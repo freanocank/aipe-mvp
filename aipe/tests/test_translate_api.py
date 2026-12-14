@@ -228,7 +228,7 @@ def test_translate_file_uses_project_workbook_layout_and_auto_dialog_mode(tmp_pa
     class FakeProjectResources:
         def profile(self, project_id):
             assert project_id == "demo/zh-en"
-            return SimpleNamespace(content_scope=content_scope)
+            return SimpleNamespace(content_scope=content_scope, source_lang="zh", target_lang="en", target_langs=("en",))
 
     cover = pd.DataFrame([["说明页"]])
     trial = pd.DataFrame(

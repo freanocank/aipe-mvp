@@ -128,7 +128,8 @@ def test_run_creates_missing_collection_when_committing(monkeypatch, tmp_path):
         async def aclose(self):
             pass
 
-    async def fake_scan_existing_pairs(client, collection, scroll_limit):
+    async def fake_scan_existing_pairs(client, collection, scroll_limit, source_lang, target_lang):
+        assert (source_lang, target_lang) == ("en", "de")
         return {}
 
     monkeypatch.setattr("qdrant_client.AsyncQdrantClient", FakeClient)
@@ -151,6 +152,7 @@ def test_run_creates_missing_collection_when_committing(monkeypatch, tmp_path):
         limit=0,
         default_status=None,
         scroll_limit=10,
+        source_lang="en", target_lang="de",
         progress=tmp_path / "summary.json",
         commit=True,
         batch_size=30,

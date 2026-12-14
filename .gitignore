@@ -31,3 +31,6 @@ venv/
 .codex-work/
 .playwright-cli/
 outputs/
+
+# Internal runtime wheels
+aipe/dist/

@@ -17,7 +17,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -43,6 +43,8 @@ class Candidate:
     target: str
     status: str
     source_file: str
+    source_lang: str = "zh"
+    target_lang: str = "en"
 
 
 @dataclass(frozen=True)
@@ -119,7 +121,7 @@ def extract_segment_text(segment_xml: str) -> str:
 
 
 def point_id_for(candidate: Candidate) -> str:
-    raw = f"{candidate.source}\x1f{candidate.target}\x1f{candidate.status or ''}"
+    raw = f"{candidate.source_lang}\x1f{candidate.target_lang}\x1f{candidate.source}\x1f{candidate.target}\x1f{candidate.status or ''}"
     return str(uuid.uuid5(_ID_NAMESPACE, raw))
 
 
@@ -213,7 +215,9 @@ def load_candidates(
     return candidates, counts
 
 
-async def scan_existing_pairs(client: Any, collection: str, limit: int) -> dict[tuple[str, str], list[ExistingPoint]]:
+async def scan_existing_pairs(client: Any, collection: str, limit: int, source_lang: str, target_lang: str) -> dict[tuple[str, str], list[ExistingPoint]]:
+    from app.services.rag_service import _language_filter
+
     existing: dict[tuple[str, str], list[ExistingPoint]] = defaultdict(list)
     offset = None
     scanned = 0
@@ -222,6 +226,7 @@ async def scan_existing_pairs(client: Any, collection: str, limit: int) -> dict[
             collection_name=collection,
             limit=limit,
             offset=offset,
+            scroll_filter=_language_filter(source_lang, target_lang),
             with_payload=["source", "target", "status"],
             with_vectors=False,
         )
@@ -281,6 +286,8 @@ def _iter_batches(items: list[Any], batch_size: int) -> Iterable[list[Any]]:
 def _point_payload(candidate: Candidate) -> dict[str, Any]:
     return {
         "source": candidate.source,
+        "source_lang": candidate.source_lang,
+        "target_lang": candidate.target_lang,
         "target": candidate.target,
         "status": candidate.status,
         "priority_rank": status_rank(candidate.status),
@@ -346,11 +353,9 @@ async def _embed_and_upsert_new(
         return 0
 
     from qdrant_client import models
-    from app.config import get_settings
     from app.dependencies import get_llm_service
     from app.services.rag_service import _VEC_DENSE, _VEC_SPARSE, _to_sparse
 
-    settings = get_settings()
     llm_svc = get_llm_service()
     source_to_candidates: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in candidates:
@@ -447,18 +452,22 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     from app.config import get_settings
 
     settings = get_settings()
+    from app.services.languages import resolve_optional_language_pair
+
+    source_lang, target_lang = resolve_optional_language_pair(args.source_lang, args.target_lang)
     collection = args.collection or settings.qdrant_collection
     candidates, per_file_counts = load_candidates(
         args.tm_dir,
         limit=args.limit,
         default_status=args.default_status,
     )
+    candidates = [replace(c, source_lang=source_lang, target_lang=target_lang) for c in candidates]
     selected, incoming_duplicates = best_candidate_by_pair(candidates)
 
     client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port, timeout=60.0)
     try:
         collection_exists = await _ensure_collection_for_import(client, collection, settings, commit=args.commit)
-        existing = await scan_existing_pairs(client, collection, args.scroll_limit) if collection_exists else {}
+        existing = await scan_existing_pairs(client, collection, args.scroll_limit, source_lang, target_lang) if collection_exists else {}
         plan = plan_incremental_import(selected, existing)
         summary = _summary_dict(
             candidates_total=len(candidates),
@@ -499,6 +508,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Incrementally import SDLTM TM files into Qdrant RAG.")
     parser.add_argument("tm_dir", type=Path, help="Directory containing .sdltm files")
+    parser.add_argument("--source-lang", default="zh")
+    parser.add_argument("--target-lang", default="en")
     parser.add_argument("--collection", default=None, help="Target Qdrant collection; default uses .env")
     parser.add_argument("--progress", type=Path, default=_DEFAULT_PROGRESS, help="Progress/summary JSON path")
     parser.add_argument("--limit", type=int, default=0, help="Only process first N candidates for testing")

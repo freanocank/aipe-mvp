@@ -39,6 +39,9 @@ class FakePipeline:
         enable_vision=True,
         project_id=None,
         use_tm_exact_match=False,
+        protected_tokens=None,
+        source_lang=None,
+        target_lang=None,
         speaker=None,
         addressee=None,
         dialog_id=None,
@@ -78,6 +81,9 @@ class FakePipeline:
         enable_vision=True,
         project_id=None,
         use_tm_exact_match=False,
+        protected_tokens=None,
+        source_lang=None,
+        target_lang=None,
     ):
         self.group_calls.append(list(sources))
         self.project_ids.append(project_id)
@@ -464,6 +470,9 @@ class FakePipelineWithDialog(FakePipeline):
         enable_vision=True,
         project_id=None,
         use_tm_exact_match=False,
+        protected_tokens=None,
+        source_lang=None,
+        target_lang=None,
         addressees=None,
         scene_ids=None,
         relationship_stages=None,

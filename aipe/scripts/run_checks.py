@@ -7,13 +7,14 @@ as the API container.
 from __future__ import annotations
 
 import argparse
+import shlex
 import subprocess
 from pathlib import Path
 
 
 def build_docker_check_command(root: Path, pytest_args: list[str]) -> list[str]:
-    pytest_tail = " ".join(pytest_args) if pytest_args else ""
-    shell = "python -m pip install pytest -q && python -m compileall -q app scripts tests && python -m pytest -q"
+    pytest_tail = shlex.join(pytest_args) if pytest_args else ""
+    shell = "uv sync --frozen --group dev && python -m compileall -q app scripts tests && python -m pytest -q"
     if pytest_tail:
         shell = f"{shell} {pytest_tail}"
     return [
@@ -21,6 +22,9 @@ def build_docker_check_command(root: Path, pytest_args: list[str]) -> list[str]:
         "compose",
         "run",
         "--rm",
+        "--no-deps",
+        "-e",
+        "UV_PROJECT_ENVIRONMENT=/app/.venv",
         "-v",
         f"{root}:/work",
         "-w",

@@ -73,6 +73,9 @@ def build_translate_params(args: argparse.Namespace, task_id: str) -> dict:
         "enable_vision": _bool_form(args.enable_vision),
         "use_tm_exact_match": _bool_form(args.use_tm_exact_match),
     }
+    for field in ("source_lang", "target_lang"):
+        if value := getattr(args, field, None):
+            data[field] = value
     if args.rag_collection:
         data["rag_collection"] = args.rag_collection
     return data
@@ -170,6 +173,8 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
     parser.add_argument("--recursive", action="store_true", help="递归查找 src-dir 下的 .xlsx")
     parser.add_argument("--task-prefix", default="", help="给 task_id 增加前缀，避免与旧进度文件冲突")
+    parser.add_argument("--source-lang")
+    parser.add_argument("--target-lang")
     parser.add_argument("--project-id", default="wwm/zh-en")
     parser.add_argument(
         "--rag-collection",

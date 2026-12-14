@@ -25,7 +25,7 @@ class WebSearchResult(BaseModel):
     )
     image_analysis: str | None = Field(
         None,
-        description="多模态 LLM（qwen3.6-plus）对配图的分析结果，用于向翻译 AI 注入视觉语境",
+        description="多模态 LLM（默认与主 LLM 同源）对配图的分析结果，用于向翻译 AI 注入视觉语境",
     )
 
 

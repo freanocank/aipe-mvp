@@ -49,6 +49,12 @@ class ReferenceCorpusService:
             self._client_loop = loop
         return self._client_instance
 
+    async def aclose(self) -> None:
+        if self._client_instance is not None:
+            await self._client_instance.close()
+            self._client_instance = None
+            self._client_loop = None
+
     async def search(
         self,
         query: str,

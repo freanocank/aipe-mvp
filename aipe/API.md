@@ -1,6 +1,6 @@
-# 燕云十六声 AI 翻译服务 — API 文档
+# AIPE 游戏本地化服务 — API 文档
 
-**版本**: 1.0.0  
+**接口版本** 1.2.0，详见[引擎发布说明](docs/ENGINE_RELEASE.md)
 **服务名称**: `yanyun-ai-translate`  
 **交互式文档**: 启动后访问 `http://localhost:8000/docs`
 
@@ -38,7 +38,7 @@
 
 ## 概述
 
-本服务是基于 FastAPI 构建的中→英游戏本地化翻译服务，专为《燕云十六声》设计。翻译流水线集成了：
+服务支持多项目和多种语言方向。下文保留原有调用示例，完整接口见运行中的 `/docs` 和[升级说明](docs/AIPE_1_2.md)。
 
 - **术语表（Terminology）**：确保角色名、地名、技能等专有名词译名一致
 - **RAG（检索增强生成）**：从历史双语语料中检索相似句子作为 LLM 参考
@@ -74,37 +74,16 @@ http://localhost:8000/api/v1
 
 ## 错误处理
 
-所有错误均返回统一 JSON 结构：
+客户端应读取 `error.code` 和 `error.request_id`，保留 `detail` 用于诊断。例如参数校验失败时会返回 HTTP 422，以下省略字段级详情。
 
 ```json
 {
-  "error": "<error_code>",
-  "detail": "<human-readable message>"
+  "error": {"code": "validation_failed", "message": "请求参数校验失败", "request_id": "req_example"},
+  "detail": {"code": "validation_failed", "message": "请求参数校验失败", "request_id": "req_example"}
 }
 ```
 
-| HTTP 状态码 | error_code | 含义 |
-|------------|-----------|------|
-| 400 | `validation_failed` 或具体业务描述 | 请求参数错误、文件格式不支持、内容为空等 |
-| 404 | - | 任务 ID 不存在 |
-| 413 | - | 单次请求文本数超过 5000 句上限 |
-| 422 | `validation_failed` | Pydantic 字段校验失败（类型错误、范围越界等）|
-| 500 | `translation_failed` | LLM 调用失败、向量库异常等翻译流程内部错误 |
-
-**422 错误示例**：
-
-```json
-{
-  "error": "validation_failed",
-  "detail": [
-    {
-      "loc": ["body", "rag_threshold"],
-      "msg": "ensure this value is less than or equal to 1.0",
-      "type": "value_error.number.not_le"
-    }
-  ]
-}
-```
+语言对与档案冲突或编辑版本过期会返回 409。模型调用异常时，检查顶层错误以及批次中每条结果的 `status` 和 `error_msg`。
 
 ---
 
@@ -122,7 +101,9 @@ http://localhost:8000/api/v1
 {
   "status": "ok",
   "service": "yanyun-ai-translate",
-  "version": "1.1.0",
+  "version": "1.2.0",
+  "engine_version": "1.3.0",
+  "chat_mode": "demo",
   "capabilities_url": "/api/v1/capabilities"
 }
 ```
@@ -137,13 +118,13 @@ curl http://localhost:8000/api/v1/health
 
 供集成方在启动时机器校验 AIPE 版本和稳定能力。`schema_version`
 只表示本响应的 JSON 结构版本；各能力的 `version` 表示对应请求/响应
-语义版本。集成方应校验所需能力及其版本，不应仅依赖路由是否存在。
+语义版本。集成方应校验所需能力及其版本，不应仅依赖路由是否存在。以下节选检索能力，另有 `chat` 和 `knowledge_bases`。
 
 ```json
 {
   "schema_version": "1.0.0",
   "service": "yanyun-ai-translate",
-  "api_version": "1.1.0",
+  "api_version": "1.2.0",
   "capabilities": {
     "scoped_rag": {
       "version": "1.0.0",
@@ -177,8 +158,9 @@ curl http://localhost:8000/api/v1/health
 | 字段 | 类型 | 必填 | 默认 | 描述 |
 |------|------|------|------|------|
 | `texts` | `string[]` | 是 | — | 待翻译中文文本列表 |
-| `source_lang` | `string` | 否 | `"zh"` | 源语言 |
-| `target_lang` | `string` | 否 | `"en"` | 目标语言 |
+| `source_lang` | `string` | 否 | 项目源语言或 `zh` | 源语言 |
+| `target_lang` | `string` | 否 | 项目主目标语言或 `en` | 目标语言 |
+| `protected_tokens` | `string[][]` | 否 | `null` | 按输入行提供必须保留的标记 |
 | `batch_size` | `integer` | 否 | `50` | 每批次并发处理句数，范围 `[1, 500]` |
 | `enable_rag` | `boolean` | 否 | `true` | 是否启用 RAG 检索增强 |
 | `rag_threshold` | `float` | 否 | `0.85` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
@@ -610,12 +592,12 @@ curl -X POST http://localhost:8000/api/v1/rag/search \
 
 | 字段 | 类型 | 必填 | 描述 |
 |------|------|------|------|
-| `file` | `file` | 是 | 风格指南文件，支持 `.txt` / `.md` / `.markdown`，最大 **1 MB**，需 UTF-8 编码 |
+| `file` | `file` | 是 | 风格指南文件，支持 `.txt` / `.md` / `.markdown` 和 `.docx`，最大 **100 MB**，需 UTF-8 编码 |
 
 **响应** `200 OK` → [StyleGuideUploadResponse](#styleguideuoloadresponse)
 
 **错误**：
-- `400` — 文件格式不支持、文件超过 1 MB、非 UTF-8 编码、内容为空
+- `400` — 文件格式不支持、文件超过 100 MB、非 UTF-8 编码、内容为空
 
 **示例**：
 
@@ -814,7 +796,7 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | 上下文备注 | `context_note`、`Context Note`、`上下文备注`、`语境备注`、`参考信息` | 最小必要的人工场景说明 |
 
 所有对话上下文字段必须与原文逐行对齐；按 `time` 排序时会与对应原文一起移动。单行对话仍保留这些字段，再由 pipeline 委托给单句翻译。
-若所选 profile 声明 `content_scope.workbook_layout`，服务会按指定 sheet、行范围和列位读取非标准客户模板，不再假定首个 sheet 的首行为表头。
+常规 XLSX 按工作表顺序读取所有可见页，忽略空白页和隐藏页。多页文件的每个非空页都要有原文列，推荐使用 `source` 或源语言代码。缺列会报告页名并拒绝整次导入。若所选 profile 声明 `content_scope.workbook_layout`，服务会按指定 sheet、行范围和列位读取非标准客户模板，不再假定首个 sheet 的首行为表头。
 
 ### 术语表文件（`/terminology/upload`）
 
@@ -826,7 +808,7 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 
 ### 风格指南文件（`/style-guide/upload`）
 
-支持 `.txt` / `.md` / `.markdown`，UTF-8 编码，文件大小上限 **1 MB**。内容会完整传入 LLM System Prompt。
+支持 `.txt` / `.md` / `.markdown` 和 `.docx`，UTF-8 编码，文件大小上限 **100 MB**。内容会完整传入 LLM System Prompt。
 
 ---
 

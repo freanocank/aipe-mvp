@@ -179,7 +179,7 @@ def test_run_checks_builds_docker_command_for_selected_tests():
     cmd = build_docker_check_command(Path("/repo/aipe"), ["tests/test_project_profiles.py"])
     assert cmd[:4] == ["docker", "compose", "run", "--rm"]
     assert "/repo/aipe:/work" in cmd
-    assert cmd[-2:] == ["-c", "python -m pip install pytest -q && python -m compileall -q app scripts tests && python -m pytest -q tests/test_project_profiles.py"]
+    assert cmd[-2:] == ["-c", "uv sync --frozen --group dev && python -m compileall -q app scripts tests && python -m pytest -q tests/test_project_profiles.py"]
 
 
 def test_batch_translate_defaults_to_project_profile_collection():

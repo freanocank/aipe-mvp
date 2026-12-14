@@ -1,7 +1,10 @@
 # aipe-mvp
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.x-blue.svg)](https://www.python.org/)
+本仓库统一维护 AIPE 翻译引擎。集成工具通过版本号和 SHA-256 锁定本仓库构建的安装包，无需另行下载源码。参见[内部发布流程](aipe/docs/ENGINE_RELEASE.md)。
+
+> 本地内部开发版，包含集成工具的受限代码。请先阅读[使用范围](INTEGRATION-NOTICE.md)和[升级说明](aipe/docs/AIPE_1_2.md)。
+
+[![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-framework-009688.svg)](https://fastapi.tiangolo.com/)
 
 [English](README.md) | 中文
@@ -10,9 +13,13 @@
 
 ## 能力
 
+- 项目档案与语境：多目标语言、人物关系、场景规则、单语参考库及逐行 Tag 约束
+- 资源管理：共享语料库、异步入库、知识库、多表术语候选、术语提取与候选翻译
+- 服务接口：流式助手、运行时模型配置及请求追踪
+
 - 翻译流水线：术语注入 → RAG 召回相似译例 → 风格指南约束 → LLM 生成
 - 术语管理：精确/模糊匹配查询、批量导入
-- 向量检索：Qdrant dense(text-embedding-3-large 1024 维) + sparse(jieba 词频) 混合召回
+- 向量检索：Qdrant dense + sparse BM25 + RRF 混合召回
 - 风格指南：检索匹配、按场景注入
 - Web 搜索兜底：RAG 弱召回或术语未命中时调博查搜索补充上下文
 - 视觉分析：从配图提取对汉译英有帮助的信息
@@ -41,9 +48,9 @@ scripts/              # 语料清洗 / Qdrant 入库 / 文件检查
 需 Docker + Docker Compose。
 
 ```bash
-cp aipe/.env.example aipe/.env   # 填入 LLM / Embedding API key、Qdrant 地址
+test -f aipe/.env || cp aipe/.env.example aipe/.env   # 填入 LLM / Embedding API key、Qdrant 地址
 cd aipe
-docker compose up -d
+docker compose up -d --build
 ```
 
 启动后访问 `http://localhost:8000/docs` 看交互式 API 文档；接口说明见 `aipe/API.md`，更多见 `aipe/QUICKSTART.md`。

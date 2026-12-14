@@ -137,7 +137,7 @@ def test_exact_lookup_lazily_creates_source_payload_index():
 
     assert asyncio.run(svc.find_exact_source_matches("源文")) == []
 
-    assert len(client.payload_index_calls) == 1
+    assert {call["field_name"] for call in client.payload_index_calls} == {"source", "source_lang", "target_lang"}
     assert client.payload_index_calls[0]["field_name"] == "source"
     assert client.payload_index_calls[0]["wait"] is True
 

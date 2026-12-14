@@ -4,10 +4,19 @@ import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 
+from app.config import Settings, get_settings
 from app.errors import TerminologyError
 from app.schemas.terminology import (
+    MultilingualTerminologyResponse,
     TerminologyListResponse,
+    TerminologyTablesResponse,
+    TerminologyTableSummary,
     TerminologyUploadResponse,
+)
+from app.services.languages import (
+    LanguageContractError,
+    resolve_optional_language_pair,
+    resolve_project_language_pair,
 )
 from app.services.project_service import (
     ProjectProfileError,
@@ -18,7 +27,10 @@ from app.services.terminology_service import (
     TerminologyService,
     get_terminology_service,
 )
-from app.utils.file_parser import parse_terminology_bytes
+from app.utils.file_parser import (
+    parse_multilingual_terminology_bytes,
+    parse_terminology_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +38,30 @@ router = APIRouter(prefix="/terminology", tags=["terminology"])
 
 
 _ALLOWED_SUFFIX = {".xlsx", ".xls", ".csv"}
+
+
+def _resolve_languages(
+    *,
+    project_id: str | None,
+    source_lang: str | None,
+    target_lang: str | None,
+    resources: ProjectResourceManager,
+) -> tuple[str | None, str | None]:
+    try:
+        if project_id:
+            profile = resources.profile(project_id)
+            return resolve_project_language_pair(
+                project_source_lang=profile.source_lang,
+                project_target_lang=profile.target_lang,
+                project_target_langs=profile.target_langs,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+        return resolve_optional_language_pair(source_lang, target_lang)
+    except LanguageContractError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post(
@@ -36,9 +72,18 @@ _ALLOWED_SUFFIX = {".xlsx", ".xls", ".csv"}
 async def upload_terminology(
     file: UploadFile = File(..., description="术语表文件，.xlsx / .xls / .csv"),
     project_id: str | None = Query(None, description="项目档案 ID，如 wwm/zh-en；不填使用旧全局术语表"),
+    source_lang: str | None = Query(None, description="源语言代码"),
+    target_lang: str | None = Query(None, description="目标语言代码"),
     svc: TerminologyService = Depends(get_terminology_service),
     project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    settings: Settings = Depends(get_settings),
 ) -> TerminologyUploadResponse:
+    resolved_source_lang, resolved_target_lang = _resolve_languages(
+        project_id=project_id,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        resources=project_resources,
+    )
     filename = file.filename or "uploaded"
     suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
     if suffix not in _ALLOWED_SUFFIX:
@@ -48,9 +93,11 @@ async def upload_terminology(
         )
 
     try:
-        content = await file.read()
+        content = await file.read(settings.upload_max_bytes + 1)
     finally:
         await file.close()
+    if len(content) > settings.upload_max_bytes:
+        raise HTTPException(status_code=413, detail=f"术语表不得超过 {settings.upload_max_bytes / 1_000_000:g} MB")
 
     try:
         parsed = parse_terminology_bytes(content, filename)
@@ -59,9 +106,18 @@ async def upload_terminology(
 
     if not parsed:
         raise HTTPException(status_code=400, detail="术语表为空或全部行无效")
+    if len(parsed) > settings.upload_max_rows:
+        raise HTTPException(status_code=413, detail="术语条目超过安全上限")
 
     try:
-        target_svc = project_resources.terminology(project_id) if project_id else svc
+        target_svc = (
+            project_resources.terminology(
+                project_id,
+                target_lang=resolved_target_lang,
+            )
+            if project_id
+            else svc
+        )
     except ProjectProfileError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -69,7 +125,11 @@ async def upload_terminology(
     previous_sources = set(target_svc.term_dict.keys())
 
     if project_id:
-        target_svc = project_resources.replace_terminology(project_id, parsed)
+        target_svc = project_resources.replace_terminology(
+            project_id,
+            parsed,
+            target_lang=resolved_target_lang,
+        )
     else:
         target_svc.load(parsed)
 
@@ -90,6 +150,8 @@ async def upload_terminology(
         total=len(target_svc.entries),
         added=added,
         updated=updated,
+        source_lang=resolved_source_lang,
+        target_lang=resolved_target_lang,
         message=(
             f"术语表加载成功，previous_total={previous_total}, "
             f"duplicates_skipped={target_svc.duplicate_count}"
@@ -106,6 +168,8 @@ async def list_terminology(
     limit: int = 100,
     offset: int = 0,
     project_id: str | None = Query(None, description="项目档案 ID，如 wwm/zh-en；不填查询旧全局术语表"),
+    source_lang: str | None = Query(None, description="源语言代码"),
+    target_lang: str | None = Query(None, description="目标语言代码"),
     svc: TerminologyService = Depends(get_terminology_service),
     project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
 ) -> TerminologyListResponse:
@@ -113,9 +177,210 @@ async def list_terminology(
         raise HTTPException(status_code=400, detail="limit 取值范围 [1, 1000]")
     if offset < 0:
         raise HTTPException(status_code=400, detail="offset 不能为负")
+    resolved_source_lang, resolved_target_lang = _resolve_languages(
+        project_id=project_id,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        resources=project_resources,
+    )
     try:
-        target_svc = project_resources.terminology(project_id) if project_id else svc
+        target_svc = (
+            project_resources.terminology(
+                project_id,
+                target_lang=resolved_target_lang,
+            )
+            if project_id
+            else svc
+        )
     except ProjectProfileError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     items = target_svc.entries[offset : offset + limit]
-    return TerminologyListResponse(total=len(target_svc.entries), items=items)
+    return TerminologyListResponse(
+        total=len(target_svc.entries),
+        items=items,
+        source_lang=resolved_source_lang,
+        target_lang=resolved_target_lang,
+    )
+
+
+def _multilingual_response(
+    entries: list[dict],
+    target_langs: tuple[str, ...],
+) -> MultilingualTerminologyResponse:
+    counts = {
+        code: sum(bool(item.get("translations", {}).get(code)) for item in entries)
+        for code in target_langs
+    }
+    return MultilingualTerminologyResponse(
+        total=len(entries),
+        items=entries,
+        counts_by_language=counts,
+        missing_by_language={code: len(entries) - count for code, count in counts.items()},
+    )
+
+
+@router.get(
+    "/multilingual",
+    response_model=MultilingualTerminologyResponse,
+    summary="查询项目多语言术语宽表",
+)
+async def list_multilingual_terminology(
+    project_id: str = Query(..., min_length=1),
+    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+) -> MultilingualTerminologyResponse:
+    try:
+        profile = project_resources.profile(project_id)
+        entries = project_resources.multilingual_terminology(project_id)
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _multilingual_response(entries, profile.target_langs)
+
+
+@router.post(
+    "/multilingual/upload",
+    response_model=MultilingualTerminologyResponse,
+    summary="原子替换项目多语言术语宽表",
+)
+async def upload_multilingual_terminology(
+    project_id: str = Query(..., min_length=1),
+    file: UploadFile = File(...),
+    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    settings: Settings = Depends(get_settings),
+) -> MultilingualTerminologyResponse:
+    try:
+        profile = project_resources.profile(project_id)
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    filename = file.filename or "multilingual-glossary.csv"
+    try:
+        content = await file.read(settings.upload_max_bytes + 1)
+    finally:
+        await file.close()
+    if len(content) > settings.upload_max_bytes:
+        raise HTTPException(status_code=413, detail=f"术语表不得超过 {settings.upload_max_bytes / 1_000_000:g} MB")
+    try:
+        parsed = parse_multilingual_terminology_bytes(
+            content,
+            filename,
+            profile.target_langs,
+            source_lang=profile.source_lang,
+            default_target=profile.target_lang,
+        )
+        if not parsed:
+            raise TerminologyError("术语表为空或没有非空 source")
+        if len(parsed) > settings.upload_max_rows:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "code": "multilingual_terminology_too_many_rows",
+                    "message": "多语言术语条目超过安全上限",
+                },
+            )
+        entries = project_resources.replace_multilingual_terminology(
+            project_id,
+            parsed,
+        )
+    except TerminologyError as exc:
+        # The Integration API can safely relay these stable validation codes to
+        # the browser.  In particular, a duplicate source must not be silently
+        # overwritten because it can carry a conflicting translation.
+        code = (
+            "multilingual_terminology_duplicate_source"
+            if "重复 source" in str(exc)
+            else "multilingual_terminology_invalid"
+        )
+        raise HTTPException(
+            status_code=400,
+            detail={"code": code, "message": str(exc)},
+        ) from exc
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _multilingual_response(entries, profile.target_langs)
+
+
+@router.get(
+    "/tables",
+    response_model=TerminologyTablesResponse,
+    summary="列出项目下并存的术语表",
+)
+async def list_terminology_tables(
+    project_id: str = Query(..., min_length=1),
+    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+) -> TerminologyTablesResponse:
+    try:
+        tables = project_resources.terminology_tables(project_id)
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return TerminologyTablesResponse(tables=[TerminologyTableSummary(**item) for item in tables])
+
+
+@router.post(
+    "/tables/upload",
+    response_model=TerminologyTablesResponse,
+    summary="新增或覆盖一张具名术语表（不影响其它表）",
+)
+async def upload_terminology_table(
+    project_id: str = Query(..., min_length=1),
+    alias: str = Query(..., min_length=1, max_length=100),
+    target_lang: str | None = Query(None),
+    file: UploadFile = File(...),
+    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    settings: Settings = Depends(get_settings),
+) -> TerminologyTablesResponse:
+    try:
+        profile = project_resources.profile(project_id)
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    filename = file.filename or "glossary.csv"
+    try:
+        content = await file.read(settings.upload_max_bytes + 1)
+    finally:
+        await file.close()
+    if len(content) > settings.upload_max_bytes:
+        raise HTTPException(status_code=413, detail=f"术语表不得超过 {settings.upload_max_bytes / 1_000_000:g} MB")
+    try:
+        if target_lang and target_lang not in profile.target_langs:
+            raise TerminologyError("所选目标语言不属于本项目，请切换工作语种后上传")
+        parsed = parse_multilingual_terminology_bytes(content, filename, profile.target_langs, source_lang=profile.source_lang, default_target=target_lang or profile.target_lang)
+        if len(parsed) > settings.upload_max_rows:
+            raise HTTPException(413, detail="术语条目超过安全上限，请分批上传")
+        if not parsed:
+            raise TerminologyError("术语表为空或没有非空 source")
+    except TerminologyError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "multilingual_terminology_invalid", "message": str(exc)},
+        ) from exc
+    try:
+        result = project_resources.add_terminology_table(project_id, alias, parsed)
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.info(
+        "术语表已登记: project=%s alias=%s total=%d",
+        project_id,
+        result["alias"],
+        result["total"],
+    )
+    return TerminologyTablesResponse(
+        tables=[TerminologyTableSummary(**item) for item in result["tables"]]
+    )
+
+
+@router.delete(
+    "/tables/{alias}",
+    response_model=TerminologyTablesResponse,
+    summary="删除一张术语表及其文件",
+)
+async def delete_terminology_table(
+    alias: str,
+    project_id: str = Query(..., min_length=1),
+    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+) -> TerminologyTablesResponse:
+    try:
+        tables = project_resources.remove_terminology_table(project_id, alias)
+    except ProjectProfileError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "terminology_table_not_found", "message": str(exc)},
+        ) from exc
+    return TerminologyTablesResponse(tables=[TerminologyTableSummary(**item) for item in tables])

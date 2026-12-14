@@ -87,7 +87,8 @@ def test_parse_style_guide_bytes_rejects_non_utf8():
         parse_style_guide_bytes(raw, "guide.txt")
 
 
-def test_parse_style_guide_bytes_rejects_oversize():
+def test_parse_style_guide_bytes_rejects_oversize(monkeypatch):
+    monkeypatch.setattr(get_settings(), "upload_max_bytes", 1024 * 1024)
     big = ("a" * (1 * 1024 * 1024 + 1)).encode("utf-8")
     with pytest.raises(StyleGuideError):
         parse_style_guide_bytes(big, "guide.md")

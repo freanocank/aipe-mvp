@@ -18,8 +18,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Literal
+from typing import Literal
 
 from app.config import Settings
 from app.schemas.translate import BatchTranslateResponse, TranslationResult
@@ -75,7 +76,10 @@ class BatchProcessor:
         texts: list[str],
         task_id: str,
         *,
+        protected_tokens: list[list[str]] | None = None,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         enable_rag: bool = True,
         rag_threshold: float | None = None,
         rag_top_k: int | None = None,
@@ -99,7 +103,7 @@ class BatchProcessor:
     ) -> BatchTranslateResponse:
         """执行批量翻译。返回包含全部已完成结果的响应（按原始顺序）。
 
-        默认路径：先按 ``(source, content_type)`` 去重，再结构聚类，按工作单元并发翻译。
+        默认路径：先按 ``(source, content_type, protected_tokens)`` 去重，再结构聚类，按工作单元并发翻译。
 
         ``dialog_mode=True`` 启用对话路径：按 ``dialog_id`` 聚合并按 ``time`` 排序，
         整段对话一次 LLM 调用；**跳过去重和结构聚类**——同一句话在不同对话语境里译法
@@ -115,9 +119,14 @@ class BatchProcessor:
         effective_cluster: bool | None = None
         total_orig = len(texts)
         cts = content_types or [None] * total_orig
+        protected = protected_tokens or [[] for _ in range(total_orig)]
         if len(cts) != total_orig:
             raise ValueError(
                 f"content_types 长度({len(cts)}) 与 texts 长度({total_orig}) 不一致"
+            )
+        if len(protected) != total_orig:
+            raise ValueError(
+                f"protected_tokens 长度({len(protected)}) 与 texts 长度({total_orig}) 不一致"
             )
 
         if dialog_mode:
@@ -147,6 +156,7 @@ class BatchProcessor:
             # 对话模式跳过去重：dialog 上下文影响译法，强制 1:1 映射
             unique_texts = list(texts)
             unique_types = list(cts)
+            unique_protected = [list(tokens) for tokens in protected]
             orig_to_unique = list(range(total_orig))
 
             units = self._build_dialog_units(
@@ -173,19 +183,21 @@ class BatchProcessor:
                 len(units) - n_dialog,
             )
         else:
-            # 1. 去重：按 (source, content_type) 去重，保持首次出现顺序
-            seen: dict[tuple[str, str | None], int] = {}
+            # 1. 去重：按 (source, content_type, protected_tokens) 去重，保持首次出现顺序
+            seen: dict[tuple[str, str | None, tuple[str, ...]], int] = {}
             unique_texts = []
             unique_types = []
+            unique_protected = []
             orig_to_unique = []
-            for text, ct in zip(texts, cts):
-                key = (text, ct)
+            for text, ct, tokens in zip(texts, cts, protected, strict=True):
+                key = (text, ct, tuple(tokens))
                 idx = seen.get(key)
                 if idx is None:
                     idx = len(unique_texts)
                     seen[key] = idx
                     unique_texts.append(text)
                     unique_types.append(ct)
+                    unique_protected.append(list(tokens))
                 orig_to_unique.append(idx)
 
             total_unique = len(unique_texts)
@@ -217,6 +229,8 @@ class BatchProcessor:
             orig_to_unique=orig_to_unique,
             context={
                 "project_id": effective_project_id,
+                "source_lang": source_lang,
+                "target_lang": target_lang,
                 "rag_collection": rag_collection,
                 "enable_rag": bool(enable_rag),
                 "rag_threshold": rag_threshold,
@@ -225,6 +239,7 @@ class BatchProcessor:
                 "web_search_dense_threshold": web_search_dense_threshold,
                 "enable_vision": bool(enable_vision),
                 "use_tm_exact_match": bool(use_tm_exact_match),
+                "protected_tokens": unique_protected,
                 "dialog_mode": bool(dialog_mode),
                 "enable_cluster": effective_cluster,
             },
@@ -241,12 +256,14 @@ class BatchProcessor:
             async with sem:
                 t0 = time.monotonic()
                 sources = [unique_texts[i] for i in unit.indices]
+                unit_tokens = [unique_protected[i] for i in unit.indices]
                 # 整组取第一个非空 content_type；单句则逐句传入
                 unit_cts = [unique_types[i] for i in unit.indices]
                 if unit.kind == "group":
                     group_ct = next((ct for ct in unit_cts if ct), None)
                     results = await self._run_group(
                         sources,
+                        protected_tokens=unit_tokens,
                         enable_rag=enable_rag,
                         rag_threshold=rag_threshold,
                         rag_top_k=rag_top_k,
@@ -256,12 +273,15 @@ class BatchProcessor:
                         web_search_dense_threshold=web_search_dense_threshold,
                         enable_vision=enable_vision,
                         project_id=effective_project_id,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
                         use_tm_exact_match=use_tm_exact_match,
                     )
                 elif unit.kind == "dialog":
                     dialog_ct = next((ct for ct in unit_cts if ct), None)
                     results = await self._run_dialog(
                         sources,
+                        protected_tokens=unit_tokens,
                         speakers=unit.speakers or [None] * len(sources),
                         times=unit.times,
                         dialog_id=unit.dialog_id,
@@ -279,11 +299,14 @@ class BatchProcessor:
                         web_search_dense_threshold=web_search_dense_threshold,
                         enable_vision=enable_vision,
                         project_id=effective_project_id,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
                         use_tm_exact_match=use_tm_exact_match,
                     )
                 else:
                     results = await self._run_singles(
                         sources,
+                        protected_tokens=unit_tokens,
                         enable_rag=enable_rag,
                         rag_threshold=rag_threshold,
                         rag_top_k=rag_top_k,
@@ -293,6 +316,8 @@ class BatchProcessor:
                         web_search_dense_threshold=web_search_dense_threshold,
                         enable_vision=enable_vision,
                         project_id=effective_project_id,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
                         use_tm_exact_match=use_tm_exact_match,
                         speakers=unit.speakers,
                         addressees=unit.addressees,
@@ -488,6 +513,7 @@ class BatchProcessor:
         self,
         sources: list[str],
         *,
+        protected_tokens: list[list[str]],
         enable_rag: bool,
         rag_threshold: float | None,
         rag_top_k: int | None,
@@ -497,6 +523,8 @@ class BatchProcessor:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
     ) -> list[TranslationResult]:
         from app.services.style_guide_service import ContentType
@@ -516,6 +544,7 @@ class BatchProcessor:
         try:
             return await self.pipeline.translate_group(
                 sources,
+                protected_tokens=protected_tokens,
                 enable_rag=enable_rag,
                 rag_threshold=rag_threshold,
                 rag_top_k=rag_top_k,
@@ -525,6 +554,8 @@ class BatchProcessor:
                 web_search_dense_threshold=web_search_dense_threshold,
                 enable_vision=enable_vision,
                 project_id=project_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
                 use_tm_exact_match=use_tm_exact_match,
             )
         except Exception as exc:  # 兜底：理论上 translate_group 不抛
@@ -543,6 +574,7 @@ class BatchProcessor:
         self,
         sources: list[str],
         *,
+        protected_tokens: list[list[str]],
         speakers: list[str | None],
         times: list[float | None] | None,
         dialog_id: str | None,
@@ -560,6 +592,8 @@ class BatchProcessor:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
     ) -> list[TranslationResult]:
         from app.services.style_guide_service import ContentType
@@ -589,6 +623,7 @@ class BatchProcessor:
             return await self.pipeline.translate_dialog(
                 sources,
                 speakers,
+                protected_tokens=protected_tokens,
                 dialog_id=dialog_id,
                 times=times,
                 enable_rag=enable_rag,
@@ -600,6 +635,8 @@ class BatchProcessor:
                 web_search_dense_threshold=web_search_dense_threshold,
                 enable_vision=enable_vision,
                 project_id=project_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
                 use_tm_exact_match=use_tm_exact_match,
                 **context_kwargs,
             )
@@ -621,6 +658,7 @@ class BatchProcessor:
         self,
         sources: list[str],
         *,
+        protected_tokens: list[list[str]],
         enable_rag: bool,
         rag_threshold: float | None,
         rag_top_k: int | None,
@@ -630,6 +668,8 @@ class BatchProcessor:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
         speakers: list[str | None] | None = None,
         addressees: list[str | None] | None = None,
@@ -657,6 +697,8 @@ class BatchProcessor:
             relationship_stage_values,
             scene_tone_values,
             context_note_values,
+            protected_tokens,
+            strict=True,
         )
         for (
             src,
@@ -667,6 +709,7 @@ class BatchProcessor:
             relationship_stage,
             scene_tone,
             context_note,
+            tokens,
         ) in rows:
             ct: ContentType | None = None
             if ct_hint:
@@ -694,6 +737,7 @@ class BatchProcessor:
                 }
                 r = await self.pipeline.translate_single(
                     src,
+                    protected_tokens=tokens,
                     enable_rag=enable_rag,
                     rag_threshold=rag_threshold,
                     rag_top_k=rag_top_k,
@@ -703,6 +747,8 @@ class BatchProcessor:
                     web_search_dense_threshold=web_search_dense_threshold,
                     enable_vision=enable_vision,
                     project_id=project_id,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
                     use_tm_exact_match=use_tm_exact_match,
                     **context_kwargs,
                 )

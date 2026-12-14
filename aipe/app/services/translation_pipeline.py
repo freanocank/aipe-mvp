@@ -12,16 +12,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.errors import TranslationError
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
 from app.schemas.translate import TranslationResult
 from app.schemas.web_search import WebSearchResult
+from app.services.languages import (
+    resolve_optional_language_pair,
+    resolve_project_language_pair,
+)
 from app.services.llm_service import LLMService
 from app.services.project_context_service import ProjectContextService
 from app.services.project_service import ProjectResourceManager
+from app.services.rag_library_service import resolve_collections
 from app.services.rag_service import RAGDiagnostics, RAGService
 from app.services.reference_corpus_service import ReferenceCorpusService
 from app.services.style_guide_service import ContentType, StyleGuideService
@@ -40,6 +45,7 @@ from app.services.translation_prompts import (
     build_group_messages,
     build_single_messages,
 )
+from app.services.translation_web_support import TranslationWebSupport
 from app.services.vision_service import VisionService
 from app.services.web_search_service import WebSearchService
 from app.utils.cluster import common_template_repr
@@ -51,8 +57,11 @@ logger = logging.getLogger(__name__)
 class _ProjectContext:
     terminology_svc: TerminologyService
     style_guide_svc: StyleGuideService
-    rag_collection: str | None
+    # 一次检索要查哪些 collection（去重、保持用户在项目里勾选的顺序）。项目可以订阅
+    # 多个具名语料库，所以这里不再是一个库名；空元组 = 这次不要 RAG 参考。
+    rag_collections: tuple[str, ...]
     base_system: str
+    source_lang: str
     target_lang: str
     web_search_prefix: str | None
     allow_web_search: bool
@@ -62,7 +71,7 @@ class _ProjectContext:
     reference_config: dict
 
 
-class TranslationPipeline:
+class TranslationPipeline(TranslationWebSupport):
     """翻译流水线。``translate_single`` / ``translate_group`` 都是无状态端到端调用。"""
 
     def __init__(
@@ -95,6 +104,7 @@ class TranslationPipeline:
         self,
         text: str,
         *,
+        protected_tokens: list[str] | None = None,
         enable_rag: bool = True,
         rag_threshold: float | None = None,
         rag_top_k: int | None = None,
@@ -104,6 +114,8 @@ class TranslationPipeline:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
         speaker: str | None = None,
         addressee: str | None = None,
@@ -128,16 +140,25 @@ class TranslationPipeline:
                 error_msg="empty input",
             )
 
-        project_ctx = self._resolve_project(project_id, rag_collection)
+        project_ctx = self._resolve_project(
+            project_id,
+            rag_collection,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
         enable_web_search = enable_web_search and project_ctx.allow_web_search
-        effective_collection = rag_collection or project_ctx.rag_collection
+        # 显式 rag_collection 参数的优先级在 _resolve_project 里已经消化掉了（它高于
+        # 项目勾选的库），这里统一只看解析结果，避免两处各判一次优先级。
+        rag_collections = project_ctx.rag_collections
 
         if use_tm_exact_match:
             direct = (
-                await self.tm_exact_match_resolver.resolve_many(
+                await self._resolve_tm_exact_matches(
                     [source],
-                    collection=effective_collection,
+                    collections=rag_collections,
                     content_type=content_type,
+                    source_lang=project_ctx.source_lang,
+                    target_lang=project_ctx.target_lang,
                 )
             )[0]
             if direct is not None:
@@ -145,38 +166,48 @@ class TranslationPipeline:
 
         # Step 0: 文本类型分类（传入时跳过，否则 LLM 预分类）
         if content_type is None:
-            content_type = await self._classify_text(
-                source, style_guide_svc=project_ctx.style_guide_svc
+            content_type = await self._classify_text(source, style_guide_svc=project_ctx.style_guide_svc)
+            logger.debug(
+                "文本分类完成 chars=%d type=%s",
+                len(source),
+                content_type.value,
             )
-            logger.debug("文本分类: %r… → %s", source[:30], content_type.value)
         else:
             logger.debug(
-                "文本分类(复用传入): %r… → %s", source[:30], content_type.value
+                "复用文本分类 chars=%d type=%s",
+                len(source),
+                content_type.value,
             )
 
         # Step 1: 术语命中匹配（仅作为 Prompt 参考段，不修改原文）
         term_matches = project_ctx.terminology_svc.find_matches(source)
 
         # Step 2: RAG 检索（异常降级为空参考）
+        reference_warning = None
         references: list[RAGSearchResult] = []
         diag: RAGDiagnostics = RAGDiagnostics(dense_top1=None, sparse_hits=0)
         if enable_rag:
             try:
                 if self._web_search_active(enable_web_search):
-                    references, diag = await self.rag_svc.search_with_diagnostics(
+                    references, diag = await self._search_with_diagnostics_multi(
                         source,
+                        collections=rag_collections,
                         threshold=rag_threshold,
                         top_k=rag_top_k,
-                        collection=effective_collection,
+                        source_lang=project_ctx.source_lang,
+                        target_lang=project_ctx.target_lang,
                     )
                 else:
-                    references = await self.rag_svc.search(
+                    references = await self.rag_svc.search_collections(
                         source,
+                        rag_collections,
                         threshold=rag_threshold,
                         top_k=rag_top_k,
-                        collection=effective_collection,
+                        source_lang=project_ctx.source_lang,
+                        target_lang=project_ctx.target_lang,
                     )
             except Exception as exc:
+                reference_warning = "参考资料读取失败，本次未使用资料参考"
                 logger.warning("RAG 检索失败，跳过参考: %s", exc)
                 references = []
                 diag = RAGDiagnostics(dense_top1=None, sparse_hits=0)
@@ -227,6 +258,7 @@ class TranslationPipeline:
             base_system=project_ctx.base_system,
             target_lang=project_ctx.target_lang,
             project_context=project_context,
+            protected_tokens=protected_tokens,
         )
 
         image_analysis = extract_image_analysis(web_refs)
@@ -253,7 +285,7 @@ class TranslationPipeline:
         return TranslationResult(
             source=source,
             translation=translation,
-            translation_reason=translation_reason,
+            translation_reason="；".join(filter(None, [translation_reason, reference_warning])) or None,
             status="success",
             content_type=content_type.value,
             terminology_used=self._term_used_view(term_matches),
@@ -269,6 +301,7 @@ class TranslationPipeline:
         self,
         sources: list[str],
         *,
+        protected_tokens: list[list[str]] | None = None,
         enable_rag: bool = True,
         rag_threshold: float | None = None,
         rag_top_k: int | None = None,
@@ -278,6 +311,8 @@ class TranslationPipeline:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
     ) -> list[TranslationResult]:
         """整组并排翻译。所有句子共享结构模板，要求 LLM 用同一目标语句式。
@@ -292,10 +327,14 @@ class TranslationPipeline:
         """
         if not sources:
             return []
+        token_lists = protected_tokens or [[] for _ in sources]
+        if len(token_lists) != len(sources):
+            raise ValueError("protected_tokens 长度必须与 sources 一致")
         if len(sources) == 1:
             return [
                 await self.translate_single(
                     sources[0],
+                    protected_tokens=token_lists[0],
                     enable_rag=enable_rag,
                     rag_threshold=rag_threshold,
                     rag_top_k=rag_top_k,
@@ -305,18 +344,27 @@ class TranslationPipeline:
                     web_search_dense_threshold=web_search_dense_threshold,
                     enable_vision=enable_vision,
                     project_id=project_id,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
                     use_tm_exact_match=use_tm_exact_match,
                 )
             ]
 
         cleaned = [(s or "").strip() for s in sources]
-        project_ctx = self._resolve_project(project_id, rag_collection)
+        project_ctx = self._resolve_project(
+            project_id,
+            rag_collection,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
         enable_web_search = enable_web_search and project_ctx.allow_web_search
-        effective_collection = rag_collection or project_ctx.rag_collection
+        # 见 translate_single：显式 rag_collection 已在 _resolve_project 里定胜负。
+        rag_collections = project_ctx.rag_collections
         if not all(cleaned):
             # 出现空串时回退单句（translate_single 会对空串返回 error 结果）
             return await self._fallback_singles(
                 sources,
+                protected_tokens=token_lists,
                 enable_rag=enable_rag,
                 rag_threshold=rag_threshold,
                 rag_top_k=rag_top_k,
@@ -326,15 +374,19 @@ class TranslationPipeline:
                 web_search_dense_threshold=web_search_dense_threshold,
                 enable_vision=enable_vision,
                 project_id=project_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
                 use_tm_exact_match=use_tm_exact_match,
             )
 
         direct_results: list[TranslationResult | None] = [None] * len(cleaned)
         if use_tm_exact_match:
-            direct_results = await self.tm_exact_match_resolver.resolve_many(
+            direct_results = await self._resolve_tm_exact_matches(
                 cleaned,
-                collection=effective_collection,
+                collections=rag_collections,
                 content_type=content_type,
+                source_lang=project_ctx.source_lang,
+                target_lang=project_ctx.target_lang,
             )
             if all(r is not None for r in direct_results):
                 return [r for r in direct_results if r is not None]
@@ -345,16 +397,16 @@ class TranslationPipeline:
                 cleaned[0], style_guide_svc=project_ctx.style_guide_svc
             )
             logger.debug(
-                "整组分类: size=%d 代表句=%r → %s",
+                "整组分类完成 size=%d representative_chars=%d type=%s",
                 len(cleaned),
-                cleaned[0][:30],
+                len(cleaned[0]),
                 content_type.value,
             )
         else:
             logger.debug(
-                "整组分类(复用传入): size=%d 代表句=%r → %s",
+                "复用整组分类 size=%d representative_chars=%d type=%s",
                 len(cleaned),
-                cleaned[0][:30],
+                len(cleaned[0]),
                 content_type.value,
             )
         for direct in direct_results:
@@ -367,29 +419,34 @@ class TranslationPipeline:
         )
 
         # Step 2: RAG（每句并行检索，按 score 合并去重）
+        reference_warning = None
         references: list[RAGSearchResult] = []
         if enable_rag:
-            references = await self._collect_references(
+            references, reference_warning = await self._collect_references(
                 cleaned,
                 threshold=rag_threshold,
                 top_k=rag_top_k,
-                collection=effective_collection,
+                collections=rag_collections,
+                source_lang=project_ctx.source_lang,
+                target_lang=project_ctx.target_lang,
             )
 
         # Step 2.5: 整组 Web 搜索兜底（只用代表句触发，整组共享一次结果）
         template_hint = common_template_repr(cleaned)
-        web_refs, web_triggered = await self._group_web_search(
+        web_refs, web_triggered = await self._group_web_search_multi(
             cleaned,
             template_hint=template_hint,
             term_matches=term_matches,
             enable_rag=enable_rag,
             rag_threshold=rag_threshold,
-            rag_collection=effective_collection,
+            rag_collections=rag_collections,
             enable_web_search=enable_web_search,
             user_threshold=web_search_dense_threshold,
             enable_vision=enable_vision,
             web_search_prefix=project_ctx.web_search_prefix,
             vision_system_prompt=project_ctx.vision_system_prompt,
+            source_lang=project_ctx.source_lang,
+            target_lang=project_ctx.target_lang,
         )
 
         # Step 3: 构建整组 prompt
@@ -416,6 +473,7 @@ class TranslationPipeline:
             target_lang=project_ctx.target_lang,
             locked_tm_results=direct_results,
             project_context=project_context,
+            protected_tokens=token_lists,
         )
 
         # Step 4: LLM 调用
@@ -425,6 +483,7 @@ class TranslationPipeline:
             logger.warning("整组翻译 LLM 失败，回退单句: %s", exc)
             fallback_results = await self._fallback_singles(
                 sources,
+                protected_tokens=token_lists,
                 enable_rag=enable_rag,
                 rag_threshold=rag_threshold,
                 rag_top_k=rag_top_k,
@@ -433,7 +492,10 @@ class TranslationPipeline:
                 web_search_dense_threshold=web_search_dense_threshold,
                 enable_vision=enable_vision,
                 project_id=project_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
                 content_type=content_type,
+                use_tm_exact_match=use_tm_exact_match,
             )
             return merge_exact_results(direct_results, fallback_results)
 
@@ -441,12 +503,13 @@ class TranslationPipeline:
         parsed = parse_numbered_output(raw, expected=len(cleaned))
         if parsed is None:
             logger.warning(
-                "整组翻译输出解析失败（期望 %d 行），回退单句。原始输出前 200 字: %r",
+                "整组翻译输出解析失败 expected=%d output_chars=%d，回退单句",
                 len(cleaned),
-                raw[:200],
+                len(raw),
             )
             fallback_results = await self._fallback_singles(
                 sources,
+                protected_tokens=token_lists,
                 enable_rag=enable_rag,
                 rag_threshold=rag_threshold,
                 rag_top_k=rag_top_k,
@@ -455,7 +518,10 @@ class TranslationPipeline:
                 web_search_dense_threshold=web_search_dense_threshold,
                 enable_vision=enable_vision,
                 project_id=project_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
                 content_type=content_type,
+                use_tm_exact_match=use_tm_exact_match,
             )
             return merge_exact_results(direct_results, fallback_results)
 
@@ -468,7 +534,7 @@ class TranslationPipeline:
             TranslationResult(
                 source=src,
                 translation=tr,
-                translation_reason=reason,
+                translation_reason="；".join(filter(None, [reason, reference_warning])) or None,
                 status="success",
                 content_type=content_type.value,
                 terminology_used=term_view,
@@ -488,6 +554,7 @@ class TranslationPipeline:
         sources: list[str],
         speakers: list[str | None],
         *,
+        protected_tokens: list[list[str]] | None = None,
         dialog_id: str | None = None,
         times: list[float | None] | None = None,
         enable_rag: bool = True,
@@ -499,6 +566,8 @@ class TranslationPipeline:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
         addressees: list[str | None] | None = None,
         scene_ids: list[str | None] | None = None,
@@ -516,6 +585,9 @@ class TranslationPipeline:
         """
         if not sources:
             return []
+        token_lists = protected_tokens or [[] for _ in sources]
+        if len(token_lists) != len(sources):
+            raise ValueError("protected_tokens 长度必须与 sources 一致")
         if len(speakers) != len(sources):
             raise ValueError(
                 f"speakers 长度({len(speakers)}) 与 sources 长度({len(sources)}) 不一致"
@@ -541,6 +613,7 @@ class TranslationPipeline:
             return [
                 await self.translate_single(
                     sources[0],
+                    protected_tokens=token_lists[0],
                     enable_rag=enable_rag,
                     rag_threshold=rag_threshold,
                     rag_top_k=rag_top_k,
@@ -550,6 +623,8 @@ class TranslationPipeline:
                     web_search_dense_threshold=web_search_dense_threshold,
                     enable_vision=enable_vision,
                     project_id=project_id,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
                     use_tm_exact_match=use_tm_exact_match,
                     speaker=speakers[0],
                     addressee=addressees[0] if addressees else None,
@@ -564,13 +639,20 @@ class TranslationPipeline:
             ]
 
         cleaned = [(s or "").strip() for s in sources]
-        project_ctx = self._resolve_project(project_id, rag_collection)
+        project_ctx = self._resolve_project(
+            project_id,
+            rag_collection,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
         enable_web_search = enable_web_search and project_ctx.allow_web_search
-        effective_collection = rag_collection or project_ctx.rag_collection
+        # 见 translate_single：显式 rag_collection 已在 _resolve_project 里定胜负。
+        rag_collections = project_ctx.rag_collections
         if not all(cleaned):
             # 出现空句时退化为单句路径，translate_single 会对空串返回 error
             return await self._fallback_singles(
                 sources,
+                protected_tokens=token_lists,
                 enable_rag=enable_rag,
                 rag_threshold=rag_threshold,
                 rag_top_k=rag_top_k,
@@ -580,6 +662,8 @@ class TranslationPipeline:
                 web_search_dense_threshold=web_search_dense_threshold,
                 enable_vision=enable_vision,
                 project_id=project_id,
+                source_lang=source_lang,
+                target_lang=target_lang,
                 use_tm_exact_match=use_tm_exact_match,
                 speakers=speakers,
                 addressees=addressees,
@@ -592,10 +676,12 @@ class TranslationPipeline:
 
         direct_results: list[TranslationResult | None] = [None] * len(cleaned)
         if use_tm_exact_match:
-            direct_results = await self.tm_exact_match_resolver.resolve_many(
+            direct_results = await self._resolve_tm_exact_matches(
                 cleaned,
-                collection=effective_collection,
+                collections=rag_collections,
                 content_type=content_type,
+                source_lang=project_ctx.source_lang,
+                target_lang=project_ctx.target_lang,
             )
             if all(r is not None for r in direct_results):
                 return [r for r in direct_results if r is not None]
@@ -615,28 +701,33 @@ class TranslationPipeline:
         )
 
         # Step 2: RAG
+        reference_warning = None
         references: list[RAGSearchResult] = []
         if enable_rag:
-            references = await self._collect_references(
+            references, reference_warning = await self._collect_references(
                 cleaned,
                 threshold=rag_threshold,
                 top_k=rag_top_k,
-                collection=effective_collection,
+                collections=rag_collections,
+                source_lang=project_ctx.source_lang,
+                target_lang=project_ctx.target_lang,
             )
 
         # Step 2.5: 对话 Web 搜索兜底（用首句作代表句，整段共享）
-        web_refs, web_triggered = await self._group_web_search(
+        web_refs, web_triggered = await self._group_web_search_multi(
             cleaned,
             template_hint="",
             term_matches=term_matches,
             enable_rag=enable_rag,
             rag_threshold=rag_threshold,
-            rag_collection=effective_collection,
+            rag_collections=rag_collections,
             enable_web_search=enable_web_search,
             user_threshold=web_search_dense_threshold,
             enable_vision=enable_vision,
             web_search_prefix=project_ctx.web_search_prefix,
             vision_system_prompt=project_ctx.vision_system_prompt,
+            source_lang=project_ctx.source_lang,
+            target_lang=project_ctx.target_lang,
         )
 
         # Step 3: 对话 prompt（times 仅用于排序，不进 prompt）
@@ -676,6 +767,7 @@ class TranslationPipeline:
             target_lang=project_ctx.target_lang,
             locked_tm_results=direct_results,
             project_context=project_context,
+            protected_tokens=token_lists,
         )
 
         term_view = self._term_used_view(term_matches)
@@ -710,10 +802,10 @@ class TranslationPipeline:
         parsed = parse_numbered_output_positional(raw, expected=len(cleaned))
         if parsed is None:
             logger.warning(
-                "对话翻译输出解析失败 dialog_id=%s 期望 %d 行，原始输出前 200 字: %r",
+                "对话翻译输出解析失败 dialog_id=%s expected=%d output_chars=%d",
                 dialog_id,
                 len(cleaned),
-                raw[:200],
+                len(raw),
             )
             error_results = self._dialog_error_results(
                 cleaned,
@@ -732,7 +824,7 @@ class TranslationPipeline:
             TranslationResult(
                 source=src,
                 translation=tr,
-                translation_reason=reason,
+                translation_reason="；".join(filter(None, [reason, reference_warning])) or None,
                 status="success",
                 content_type=content_type.value,
                 terminology_used=term_view,
@@ -777,17 +869,52 @@ class TranslationPipeline:
     # ---------- helpers ----------
 
     def _resolve_project(
-        self, project_id: str | None, rag_collection: str | None
+        self,
+        project_id: str | None,
+        rag_collection: str | None,
+        *,
+        source_lang: str | None,
+        target_lang: str | None,
     ) -> _ProjectContext:
         if project_id and self.project_resources is not None:
             profile = self.project_resources.profile(project_id)
+            resolved_source, resolved_target = resolve_project_language_pair(
+                project_source_lang=profile.source_lang,
+                project_target_lang=profile.target_lang,
+                project_target_langs=profile.target_langs,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+            active_profile = replace(
+                profile,
+                source_lang=resolved_source,
+                target_lang=resolved_target,
+                language_pair=f"{resolved_source.upper()}-{resolved_target.upper()}",
+            )
             prompt_notes = self.project_resources.prompt_notes(project_id)
             return _ProjectContext(
-                terminology_svc=self.project_resources.terminology(project_id),
+                terminology_svc=self.project_resources.terminology(
+                    project_id,
+                    target_lang=resolved_target,
+                ),
                 style_guide_svc=self.project_resources.style_guide(project_id),
-                rag_collection=rag_collection or profile.qdrant_collection,
-                base_system=base_system_for_project(profile, prompt_notes),
-                target_lang=profile.target_lang,
+                # 项目勾选的库优先：rag_library_ids=None（从没设置过）才回落到项目
+                # 自己的 qdrant_collection（历史项目行为），[]（显式一个都不勾）就是
+                # 不查、不回落——这两者语义不同，交给 resolve_collections 区分。
+                # 调用方显式传 rag_collection 时以它为准：那是「临时指定单个库」的
+                # 逃生舱，过去优先级最高，不能因为多库改造被降级。
+                rag_collections=(
+                    (rag_collection,)
+                    if rag_collection
+                    else tuple(
+                        resolve_collections(
+                            profile.rag_library_ids, profile.qdrant_collection
+                        )
+                    )
+                ),
+                base_system=base_system_for_project(active_profile, prompt_notes),
+                source_lang=resolved_source,
+                target_lang=resolved_target,
                 web_search_prefix=profile.web_search_prefix,
                 allow_web_search=profile.allow_web_search,
                 vision_system_prompt=profile.vision_system_prompt,
@@ -798,16 +925,30 @@ class TranslationPipeline:
                 reference_config=getattr(profile, "reference_context", {}) or {},
             )
         if project_id and self.project_resources is None:
-            logger.warning(
-                "收到 project_id=%s，但未配置 ProjectResourceManager，使用旧全局状态",
-                project_id,
-            )
+            logger.warning("收到 project_id=%s，但未配置 ProjectResourceManager，使用旧全局状态", project_id)
+        resolved_source, resolved_target = resolve_optional_language_pair(
+            source_lang,
+            target_lang,
+        )
+        resolved_source = resolved_source or "zh"
+        resolved_target = resolved_target or "en"
         return _ProjectContext(
             terminology_svc=self.terminology_svc,
             style_guide_svc=self.style_guide_svc,
-            rag_collection=rag_collection,
-            base_system=BASE_SYSTEM,
-            target_lang="en",
+            # 没有项目档案（旧全局状态）时沿用改造前的语义：显式 rag_collection 优先，
+            # 否则用 RAGService 的默认 collection。过去是传 collection=None 让
+            # RAGService 自己回落默认库，多库改造后没有这个隐式回落了，所以在构造
+            # context 时就把默认库显式写进来，保持等价。
+            rag_collections=tuple(
+                item for item in (rag_collection or self.rag_svc.collection,) if item
+            ),
+            base_system=(
+                f"{BASE_SYSTEM.rstrip()}\n\n## 项目背景\n"
+                f"语言方向：{resolved_source.upper()}-{resolved_target.upper()}\n"
+                f"请将源语言文本翻译为 {resolved_target}。"
+            ),
+            source_lang=resolved_source,
+            target_lang=resolved_target,
             web_search_prefix=None,
             allow_web_search=True,
             vision_system_prompt=None,
@@ -895,6 +1036,196 @@ class TranslationPipeline:
     def _join_context(*parts: str) -> str:
         return "\n\n".join(part.strip() for part in parts if part and part.strip())
 
+    async def _search_with_diagnostics_multi(
+        self,
+        query: str,
+        *,
+        collections: tuple[str, ...],
+        threshold: float | None,
+        top_k: int | None,
+        source_lang: str | None,
+        target_lang: str | None,
+    ) -> tuple[list[RAGSearchResult], RAGDiagnostics]:
+        """多库检索 + 合并诊断信息（供 web search 的「弱召回」判断使用）。
+
+        ``RAGService`` 只有单库版的 ``search_with_diagnostics``，所以多库时在这里
+        扇出并发调用，而不是给 RAGService 加新方法。合并规则：
+
+        - 参考段：各库结果按 score 降序合并后取 Top-K，与 ``search_collections``
+          的取法一致——开不开 web search 不该让参考段的来源和排序变样；
+        - ``dense_top1`` 取各库最大值：只要有一个库能高相似度召回，就不算弱召回；
+        - ``sparse_hits`` 取各库之和：任一库有 lexical 命中都算有召回。
+
+        两个诊断值都朝「算作有召回」的方向合并，因为 web search 的触发条件是
+        「术语 0 命中 + RAG 弱召回」：项目订阅了多个库时真正该问的是"勾选的库**都**
+        召回不到吗"，而不是"某一个库召回不到吗"——后者会在别的库明明有强命中时
+        白白触发一次外部搜索。单库时直接透传，与改造前逐字节一致。
+        """
+        if not collections:
+            # 一个库都没勾（rag_library_ids=[]）：没有 RAG 可诊断。诊断值留空会让
+            # 下面的弱召回判断成立，从而允许 web search 兜底——本地一条语料都没有时
+            # 这恰恰是想要的结果。
+            return [], RAGDiagnostics(dense_top1=None, sparse_hits=0)
+        if len(collections) == 1:
+            return await self.rag_svc.search_with_diagnostics(
+                query,
+                threshold=threshold,
+                top_k=top_k,
+                collection=collections[0],
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+
+        outcomes = await asyncio.gather(
+            *(
+                self.rag_svc.search_with_diagnostics(
+                    query,
+                    threshold=threshold,
+                    top_k=top_k,
+                    collection=collection,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                )
+                for collection in collections
+            ),
+            return_exceptions=True,
+        )
+
+        failures = [item for item in outcomes if isinstance(item, BaseException)]
+        if len(failures) == len(outcomes):
+            # 全部库都失败：把异常交回调用方，沿用既有的「RAG 失败降级为空参考」分支；
+            # 部分失败则只记日志跳过，不让一个坏库把整次检索拖没。
+            raise failures[0]
+
+        merged: list[RAGSearchResult] = []
+        dense_top1: float | None = None
+        sparse_hits = 0
+        for collection, outcome in zip(collections, outcomes):
+            if isinstance(outcome, BaseException):
+                logger.warning("多库诊断检索跳过 %s: %s", collection, outcome)
+                continue
+            refs, diag = outcome
+            merged.extend(refs)
+            sparse_hits += diag.sparse_hits
+            if diag.dense_top1 is not None:
+                dense_top1 = (
+                    diag.dense_top1
+                    if dense_top1 is None
+                    else max(dense_top1, diag.dense_top1)
+                )
+
+        merged.sort(key=lambda item: item.score, reverse=True)
+        k = self.rag_svc.top_k if top_k is None else top_k
+        return merged[:k], RAGDiagnostics(dense_top1=dense_top1, sparse_hits=sparse_hits)
+
+    async def _resolve_tm_exact_matches(
+        self,
+        sources: list[str],
+        *,
+        collections: tuple[str, ...],
+        content_type: ContentType | None,
+        source_lang: str | None,
+        target_lang: str | None,
+    ) -> list[TranslationResult | None]:
+        """多库下的 TM 精确匹配：逐库查，按勾选顺序取第一个命中的库。
+
+        ``TMExactMatchResolver`` / ``find_exact_source_matches_many`` 都只接受单个
+        collection，所以在这里按库扇出，而不是把多库压成第一个库：压掉的话用户勾了
+        3 个库却只有第 1 个库参与精确匹配，而且界面不会有任何提示。
+
+        精确匹配的 score 恒为 1.0（就是 source 完全相等），跨库没有可比性，因此平局
+        按「用户勾选顺序靠前优先」，与 ``resolve_collections`` 保持勾选顺序的约定一致。
+        """
+        if not collections:
+            # 一个库都没勾：不能把 None 透传下去——RAGService 会把 None 当成「用默认
+            # collection」，等于绕开用户的勾选。显式返回「没有命中」。
+            return [None] * len(sources)
+        if len(collections) == 1:
+            return await self.tm_exact_match_resolver.resolve_many(
+                sources,
+                collection=collections[0],
+                content_type=content_type,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+
+        outcomes = await asyncio.gather(
+            *(
+                self.tm_exact_match_resolver.resolve_many(
+                    sources,
+                    collection=collection,
+                    content_type=content_type,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                )
+                for collection in collections
+            ),
+            return_exceptions=True,
+        )
+
+        merged: list[TranslationResult | None] = []
+        for index in range(len(sources)):
+            hit: TranslationResult | None = None
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException) or outcome[index] is None:
+                    continue
+                hit = outcome[index]
+                break
+            merged.append(hit)
+        return merged
+
+    async def _group_web_search_multi(
+        self,
+        cleaned: list[str],
+        *,
+        template_hint: str,
+        term_matches: list[TermEntry],
+        enable_rag: bool,
+        rag_threshold: float | None,
+        rag_collections: tuple[str, ...],
+        enable_web_search: bool,
+        user_threshold: float | None,
+        enable_vision: bool = True,
+        web_search_prefix: str | None = None,
+        vision_system_prompt: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
+    ) -> tuple[list[WebSearchResult], bool]:
+        """整组 / 整段对话的 web search 兜底，诊断值取自**全部**勾选的库。
+
+        基类的 ``_group_web_search`` 只收单个 ``rag_collection``；把多库压成一个库
+        传进去，触发判断就只看得到第一个库——别的库有强召回时仍会误触发 web search，
+        和单句路径的口径不一致。所以这里复用同一套合并诊断，只借用基类的
+        ``_maybe_web_search`` 做实际的触发与搜索。
+        """
+        if not self._web_search_active(enable_web_search) or not enable_rag:
+            return [], False
+
+        representative_query = template_hint if template_hint else cleaned[0]
+        try:
+            _, diagnostics = await self._search_with_diagnostics_multi(
+                representative_query,
+                collections=rag_collections,
+                threshold=rag_threshold,
+                top_k=1,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+        except Exception as exc:
+            logger.warning("整组 RAG 诊断查询失败，跳过 web search: %s", exc)
+            return [], False
+
+        return await self._maybe_web_search(
+            representative_query,
+            term_matches=term_matches,
+            diag=diagnostics,
+            enable_web_search=enable_web_search,
+            user_threshold=user_threshold,
+            enable_vision=enable_vision,
+            web_search_prefix=web_search_prefix,
+            vision_system_prompt=vision_system_prompt,
+        )
+
     async def _classify_text(
         self,
         source: str,
@@ -928,7 +1259,7 @@ class TranslationPipeline:
         for ct in ContentType:
             if ct != ContentType.UNKNOWN and ct.value in raw:
                 return ct
-        logger.debug("分类结果 %r 不匹配已知类型，退化为 UNKNOWN", raw)
+        logger.debug("分类结果不匹配已知类型，退化为 UNKNOWN chars=%d", len(raw))
         return ContentType.UNKNOWN
 
     def _collect_terms(
@@ -955,17 +1286,25 @@ class TranslationPipeline:
         *,
         threshold: float | None,
         top_k: int | None,
-        collection: str | None = None,
-    ) -> list[RAGSearchResult]:
+        collections: tuple[str, ...] = (),
+        source_lang: str | None = None,
+        target_lang: str | None = None,
+    ) -> tuple[list[RAGSearchResult], str | None]:
         """对一组句子并行做 RAG 检索，按 (source,target) 去重并按 score 降序保留。
 
+        每句都在**全部**勾选的库上检索（``search_collections`` 自己负责合并排序），
         单句检索异常不会拖垮整组，错误会被吞掉记日志。
         """
         try:
             results = await asyncio.gather(
                 *(
-                    self.rag_svc.search(
-                        s, threshold=threshold, top_k=top_k, collection=collection
+                    self.rag_svc.search_collections(
+                        s,
+                        collections,
+                        threshold=threshold,
+                        top_k=top_k,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
                     )
                     for s in sources
                 ),
@@ -973,7 +1312,7 @@ class TranslationPipeline:
             )
         except Exception as exc:
             logger.warning("整组 RAG 检索整体失败: %s", exc)
-            return []
+            return [], "参考资料读取失败，本次未使用资料参考"
 
         seen: dict[tuple[str, str], RAGSearchResult] = {}
         for r in results:
@@ -989,12 +1328,14 @@ class TranslationPipeline:
         merged = sorted(seen.values(), key=lambda r: r.score, reverse=True)
         per_query_k = top_k if top_k is not None else self.rag_svc.top_k
         cap = max(per_query_k, per_query_k * 2)
-        return merged[:cap]
+        warning = "部分参考资料读取失败" if any(isinstance(result, Exception) for result in results) else None
+        return merged[:cap], warning
 
     async def _fallback_singles(
         self,
         sources: list[str],
         *,
+        protected_tokens: list[list[str]] | None = None,
         enable_rag: bool,
         rag_threshold: float | None,
         rag_top_k: int | None,
@@ -1004,6 +1345,8 @@ class TranslationPipeline:
         web_search_dense_threshold: float | None = None,
         enable_vision: bool = True,
         project_id: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
         use_tm_exact_match: bool = False,
         speakers: list[str | None] | None = None,
         addressees: list[str | None] | None = None,
@@ -1014,10 +1357,12 @@ class TranslationPipeline:
         context_notes: list[str | None] | None = None,
     ) -> list[TranslationResult]:
         out: list[TranslationResult] = []
-        for index, src in enumerate(sources):
+        token_lists = protected_tokens or [[] for _ in sources]
+        for index, (src, tokens) in enumerate(zip(sources, token_lists, strict=True)):
             out.append(
                 await self.translate_single(
                     src,
+                    protected_tokens=tokens,
                     enable_rag=enable_rag,
                     rag_threshold=rag_threshold,
                     rag_top_k=rag_top_k,
@@ -1027,6 +1372,8 @@ class TranslationPipeline:
                     web_search_dense_threshold=web_search_dense_threshold,
                     enable_vision=enable_vision,
                     project_id=project_id,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
                     use_tm_exact_match=use_tm_exact_match,
                     speaker=speakers[index] if speakers else None,
                     addressee=addressees[index] if addressees else None,
@@ -1040,167 +1387,6 @@ class TranslationPipeline:
                 )
             )
         return out
-
-    # ---------- Web 搜索触发逻辑 ----------
-
-    def _web_search_active(self, enable_web_search: bool) -> bool:
-        """请求级开关 ∧ 注入了 web_search_svc ∧ 服务自身 enabled。任一缺失就跳过。"""
-        return (
-            enable_web_search
-            and self.web_search_svc is not None
-            and getattr(self.web_search_svc, "enabled", False)
-        )
-
-    @staticmethod
-    def _should_trigger_web_search(
-        *,
-        term_count: int,
-        dense_top1: float | None,
-        sparse_hits: int,
-        dense_threshold: float,
-    ) -> bool:
-        """术语未命中、sparse 未命中、且 dense top1 < 阈值时才触发。
-
-        ``dense_top1 is None`` 视为 0（无召回，触发）。
-        """
-        if term_count > 0:
-            return False
-        if sparse_hits > 0:
-            return False
-        score = dense_top1 if dense_top1 is not None else 0.0
-        return score < dense_threshold
-
-    async def _maybe_web_search(
-        self,
-        query: str,
-        *,
-        term_matches: list[TermEntry],
-        diag: RAGDiagnostics,
-        enable_web_search: bool,
-        user_threshold: float | None,
-        enable_vision: bool = True,
-        web_search_prefix: str | None = None,
-        vision_system_prompt: str | None = None,
-    ) -> tuple[list[WebSearchResult], bool]:
-        """单句路径用：判定 + 调用 Web 搜索。返回 (refs, triggered)。
-
-        永远不抛异常（WebSearchService 内部已静默降级）。
-        """
-        if not self._web_search_active(enable_web_search):
-            return [], False
-        thr = (
-            user_threshold
-            if user_threshold is not None
-            else self.default_web_search_dense_threshold
-        )
-        if not self._should_trigger_web_search(
-            term_count=len(term_matches),
-            dense_top1=diag.dense_top1,
-            sparse_hits=diag.sparse_hits,
-            dense_threshold=thr,
-        ):
-            return [], False
-        logger.info(
-            "web_search trigger query=%r dense_top1=%s sparse_hits=%d",
-            query[:30],
-            diag.dense_top1,
-            diag.sparse_hits,
-        )
-        try:
-            refs = await self.web_search_svc.search(query, prefix=web_search_prefix)  # type: ignore[union-attr]
-        except Exception as exc:  # WebSearchService 已经静默降级，这里只是双保险
-            logger.warning("web search 异常，降级为空参考: %s", exc)
-            refs = []
-
-        # 对第一条结果的配图做多模态分析（仅在有图且有 vision_svc 且启用视觉分析时）
-        if enable_vision and refs and self.vision_svc:
-            first = refs[0]
-            if first.image_url and first.image_analysis is None:
-                analysis = await self.vision_svc.analyze_image(
-                    first.image_url,
-                    system_prompt=vision_system_prompt,
-                )
-                if analysis:
-                    refs[0] = first.model_copy(update={"image_analysis": analysis})
-
-        return refs, True
-
-    async def _group_web_search(
-        self,
-        cleaned: list[str],
-        *,
-        template_hint: str,
-        term_matches: list[TermEntry],
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_collection: str | None,
-        enable_web_search: bool,
-        user_threshold: float | None,
-        enable_vision: bool = True,
-        web_search_prefix: str | None = None,
-        vision_system_prompt: str | None = None,
-    ) -> tuple[list[WebSearchResult], bool]:
-        """整组/对话路径用：只对代表句发一次诊断查询并触发 Web 搜索。
-
-        代表句选择：``template_hint`` 非空时用 template_hint（组共有骨架），
-        否则退到 ``cleaned[0]``。
-        """
-        if not self._web_search_active(enable_web_search):
-            return [], False
-        if not enable_rag:
-            # RAG 关闭时没有诊断信息，认为是弱召回的扩展条件不成立 → 不触发
-            return [], False
-
-        rep_query = template_hint if template_hint else cleaned[0]
-        try:
-            _refs, diag = await self.rag_svc.search_with_diagnostics(
-                rep_query,
-                threshold=rag_threshold,
-                top_k=1,
-                collection=rag_collection,
-            )
-        except Exception as exc:
-            logger.warning("整组 RAG 诊断查询失败，跳过 web search: %s", exc)
-            return [], False
-
-        return await self._maybe_web_search(
-            rep_query,
-            term_matches=term_matches,
-            diag=diag,
-            enable_web_search=enable_web_search,
-            user_threshold=user_threshold,
-            enable_vision=enable_vision,
-            web_search_prefix=web_search_prefix,
-            vision_system_prompt=vision_system_prompt,
-        )
-
-    @staticmethod
-    def _term_used_view(term_matches: list[TermEntry]) -> list[dict]:
-        out: list[dict] = []
-        for entry in term_matches:
-            item = {"source": entry.source, "target": entry.target}
-            if entry.category:
-                item["category"] = entry.category
-            out.append(item)
-        return out
-
-    @staticmethod
-    def _refs_view(references: list[RAGSearchResult]) -> list[dict] | None:
-        if not references:
-            return None
-        out: list[dict] = []
-        for r in references:
-            item = {"source": r.source, "target": r.target, "score": round(r.score, 4)}
-            if r.status:
-                item["status"] = r.status
-            out.append(item)
-        return out
-
-    @staticmethod
-    def _web_view(web_refs: list[WebSearchResult] | None) -> list[dict] | None:
-        if not web_refs:
-            return None
-        return [r.model_dump() for r in web_refs]
 
 
 def _bounded_positive_int(value, *, default: int, maximum: int) -> int:

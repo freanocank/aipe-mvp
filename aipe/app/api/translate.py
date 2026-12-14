@@ -12,12 +12,18 @@ import logging
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
+from app.config import get_settings
 from app.dependencies import get_batch_processor
 from app.schemas.translate import BatchTranslateResponse, TranslateRequest
 from app.services.batch_processor import BatchProcessor
+from app.services.languages import (
+    LanguageContractError,
+    resolve_optional_language_pair,
+    resolve_project_language_pair,
+)
 from app.services.project_service import (
     ProjectProfileError,
     ProjectResourceManager,
@@ -56,10 +62,38 @@ def _new_task_id() -> str:
     return uuid.uuid4().hex[:16]
 
 
+def _translation_languages(
+    *,
+    project_id: str | None,
+    source_lang: str | None,
+    target_lang: str | None,
+    resources: ProjectResourceManager,
+) -> tuple[str, str]:
+    if not project_id:
+        try:
+            return resolve_optional_language_pair(source_lang or "zh", target_lang or "en")
+        except LanguageContractError as exc:
+            raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
+    try:
+        profile = resources.profile(project_id)
+        return resolve_project_language_pair(
+            project_source_lang=profile.source_lang,
+            project_target_lang=profile.target_lang,
+            project_target_langs=profile.target_langs,
+            source_lang=source_lang or profile.source_lang,
+            target_lang=target_lang or profile.target_lang,
+        )
+    except LanguageContractError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except ProjectProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("", response_model=BatchTranslateResponse, summary="单句/批量翻译")
 async def translate(
     request: TranslateRequest,
     processor: BatchProcessor = Depends(get_batch_processor),
+    resources: ProjectResourceManager = Depends(get_project_resource_manager),
 ) -> BatchTranslateResponse:
     if not request.texts:
         raise HTTPException(status_code=400, detail="texts 不能为空")
@@ -68,6 +102,14 @@ async def translate(
             status_code=413,
             detail=f"单次请求超过上限 {_MAX_TEXTS_PER_REQUEST} 句，请改用 /translate/file",
         )
+    if request.protected_tokens is not None and len(request.protected_tokens) != len(request.texts):
+        raise HTTPException(status_code=422, detail="protected_tokens 长度必须与 texts 一致")
+    source_lang, target_lang = _translation_languages(
+        project_id=request.project_id or processor.settings.default_project,
+        source_lang=request.source_lang if "source_lang" in request.model_fields_set else None,
+        target_lang=request.target_lang if "target_lang" in request.model_fields_set else None,
+        resources=resources,
+    )
 
     task_id = request.task_id or _new_task_id()
     logger.info(
@@ -85,8 +127,11 @@ async def translate(
     )
     return await processor.process(
         texts=request.texts,
+        protected_tokens=request.protected_tokens,
         task_id=task_id,
         project_id=request.project_id,
+        source_lang=source_lang,
+        target_lang=target_lang,
         enable_rag=request.enable_rag,
         rag_threshold=request.rag_threshold,
         rag_top_k=request.rag_top_k,
@@ -116,6 +161,8 @@ async def translate(
 )
 async def translate_file(
     file: UploadFile = File(...),
+    source_lang: str | None = Form(None, description="源语言代码"),
+    target_lang: str | None = Form(None, description="目标语言代码"),
     batch_size: int = Form(50, ge=1, le=500),
     enable_rag: bool = Form(True),
     rag_threshold: float = Form(0.85, ge=0.0, le=1.0),
@@ -154,12 +201,15 @@ async def translate_file(
         description="是否直接采用 TM 精确源文匹配结果；命中则跳过 LLM 翻译，未命中照常翻译",
     ),
     task_id: str | None = Form(None),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
     processor: BatchProcessor = Depends(get_batch_processor),
+    resources: ProjectResourceManager = Depends(get_project_resource_manager),
 ) -> BatchTranslateResponse:
     filename = file.filename or "uploaded.txt"
     try:
-        raw = await file.read()
+        limit = get_settings().upload_max_bytes
+        raw = await file.read(limit + 1)
+        if len(raw) > limit:
+            raise HTTPException(status_code=413, detail="待译文件超过上传上限")
     finally:
         await file.close()
 
@@ -167,18 +217,27 @@ async def translate_file(
     effective_project_id = project_id or processor.settings.default_project
     if effective_project_id:
         try:
-            content_scope = project_resources.profile(effective_project_id).content_scope
+            content_scope = resources.profile(effective_project_id).content_scope
         except ProjectProfileError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    source_lang, target_lang = _translation_languages(
+        project_id=project_id or processor.settings.default_project,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        resources=resources,
+    )
+
     try:
-        items = parse_text_bytes(raw, filename, content_scope=content_scope)
+        items = parse_text_bytes(raw, filename, content_scope=content_scope, source_lang=source_lang)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not items:
         raise HTTPException(status_code=400, detail="文件中未解析到任何待译文本")
 
+    if len(items) > get_settings().upload_max_rows:
+        raise HTTPException(status_code=413, detail="待译文件超过行数上限")
     texts = [item["source"] for item in items]
     content_types = [item.get("content_type") for item in items]
 
@@ -224,6 +283,8 @@ async def translate_file(
         texts=texts,
         task_id=tid,
         project_id=project_id,
+        source_lang=source_lang,
+        target_lang=target_lang,
         enable_rag=enable_rag,
         rag_threshold=rag_threshold,
         rag_top_k=rag_top_k,

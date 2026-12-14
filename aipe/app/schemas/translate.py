@@ -1,8 +1,16 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.services.languages import (
+    normalize_language_code,
+    resolve_optional_language_pair,
+)
 
 
 class TranslateRequest(BaseModel):
     texts: list[str] = Field(..., description="待翻译文本列表")
+    protected_tokens: list[list[str]] | None = Field(
+        None, description="每句必须原样、等量、按序保留的 Tag/变量列表，与 texts 一一对应"
+    )
     source_lang: str = Field("zh", description="源语言")
     target_lang: str = Field("en", description="目标语言")
     batch_size: int = Field(50, ge=1, le=500, description="每批次处理句数")
@@ -43,7 +51,7 @@ class TranslateRequest(BaseModel):
     enable_vision: bool = Field(
         True,
         description=(
-            "是否启用多模态模型（qwen-plus）对 Web 搜索配图进行分析，提供 image_analysis。"
+            "是否启用多模态模型（默认与主 LLM 同源）对 Web 搜索配图进行分析，提供 image_analysis。"
             "仅在 enable_web_search=True 且触发了 Web 搜索时生效；关闭后 image_analysis 始终为 None。"
         ),
     )
@@ -54,6 +62,17 @@ class TranslateRequest(BaseModel):
             "直接使用该 target 作为译文并跳过 LLM 翻译；未命中则照常翻译。"
         ),
     )
+
+    @field_validator("source_lang", "target_lang")
+    @classmethod
+    def normalize_translation_language(cls, value: str, info) -> str:
+        return normalize_language_code(value, field_name=info.field_name)
+
+    @model_validator(mode="after")
+    def validate_language_pair(self) -> "TranslateRequest":
+        if {"source_lang", "target_lang"} <= self.model_fields_set:
+            resolve_optional_language_pair(self.source_lang, self.target_lang)
+        return self
 
 
 class TranslationResult(BaseModel):

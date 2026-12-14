@@ -1,18 +1,21 @@
 # aipe-mvp
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.x-blue.svg)](https://www.python.org/)
+This repository owns the AIPE translation engine. Integration pins a wheel built here and can run without a separate AIPE checkout. See the [internal release workflow](aipe/docs/ENGINE_RELEASE.md).
+
+> Internal development version. See the [integration notice](INTEGRATION-NOTICE.md) and [upgrade notes](aipe/docs/AIPE_1_2.md) before use.
+
+[![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-framework-009688.svg)](https://fastapi.tiangolo.com/)
 
 English | [中文](README_ZH.md)
 
 ## Overview
 
- Multi-project, multilingual game-localization translation service built with FastAPI, Qdrant, terminology, style guides, and RAG retrieval. Where Winds Meet ZH-to-EN is one supported use case.
+Multi-project, multilingual game-localization translation service built with FastAPI, Qdrant, terminology, style guides, and RAG retrieval. Where Winds Meet ZH-to-EN is one supported use case.
 
 ## Key Capabilities
 
-- Provides an API-based translation service.
+- Supports project-specific characters, relationships, scenes, multilingual terminology and protected tokens.
 - Uses vector retrieval for translation memory and reference corpora.
 - Combines terminology, style guides, and web-search fallback.
 
@@ -20,9 +23,9 @@ English | [中文](README_ZH.md)
 
  Configure the service, vector store, and project resources as described below, then start FastAPI.
 
-## Notes
+## Backend services
 
- Repository facts follow the service structure and configuration details below.
+Shared corpora, asynchronous ingestion, knowledge documents, terminology extraction, streaming chat and runtime configuration are exposed through FastAPI. See `/docs` for the live schema.
 
 ## Command and Configuration Reference
 
@@ -45,7 +48,7 @@ scripts/              # corpus cleaning / Qdrant ingestion / file checks
 ```
 
 ```bash
-cp aipe/.env.example aipe/.env   # add LLM / embedding API key and Qdrant URL
+test -f aipe/.env || cp aipe/.env.example aipe/.env   # add LLM / embedding API key and Qdrant URL
 cd aipe
-docker compose up -d
+docker compose up -d --build
 ```

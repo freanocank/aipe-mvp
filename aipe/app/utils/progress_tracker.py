@@ -202,14 +202,11 @@ def _state_mismatches(state: dict[str, Any], requested: dict[str, Any]) -> list[
     requested_context_raw = requested.get("context") or {}
     if existing_context_raw or requested_context_raw:
         if not existing_context_raw and requested_context_raw:
-            legacy_tm_enabled = _context_with_compat_defaults(existing_context_raw)[
-                "use_tm_exact_match"
-            ]
-            requested_tm_enabled = _context_with_compat_defaults(requested_context_raw)[
-                "use_tm_exact_match"
-            ]
-            if legacy_tm_enabled != requested_tm_enabled:
-                mismatches.append("context.use_tm_exact_match")
+            legacy_context = _context_with_compat_defaults(existing_context_raw)
+            requested_context = _context_with_compat_defaults(requested_context_raw)
+            for key in ("use_tm_exact_match", "source_lang", "target_lang", "protected_tokens"):
+                if legacy_context[key] != requested_context[key]:
+                    mismatches.append(f"context.{key}")
             return mismatches
         existing_context = _context_with_compat_defaults(existing_context_raw)
         requested_context = _context_with_compat_defaults(requested_context_raw)
@@ -222,6 +219,10 @@ def _state_mismatches(state: dict[str, Any], requested: dict[str, Any]) -> list[
 def _context_with_compat_defaults(context: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(context)
     normalized.setdefault("use_tm_exact_match", False)
+    if not any(normalized.get("protected_tokens") or []):
+        normalized["protected_tokens"] = []
+    normalized.setdefault("source_lang", "zh")
+    normalized.setdefault("target_lang", "en")
     return normalized
 
 

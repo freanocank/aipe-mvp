@@ -1,0 +1,10 @@
+*
+!app/
+!app/**
+!scripts/
+!scripts/**
+!pyproject.toml
+!uv.lock
+**/__pycache__/
+**/*.pyc
+!NOTICE.md

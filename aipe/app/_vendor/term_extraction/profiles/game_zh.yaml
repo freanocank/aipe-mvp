@@ -1,0 +1,17 @@
+game_type: 中文游戏本地化
+task_description: 提取需要统一译法的专名、属性和机制。
+core_principle: 优先收录名词、名词短语和形容词，保留完整词界。
+term_categories: [角色与称号, 地点与区域, 组织, 物品, 卡牌与技能, 伤害与属性, 状态与特质, 战斗与探索机制, 世界观]
+extract_examples:
+  include: [角色姓名、地图地名、明确命名的技能或状态]
+  exclude: [普通动作、对白片段、标签和数值占位符]
+extraction_notes:
+  - 同一动词用作技能名时须有明确的命名依据。
+fewshot_examples:
+  - {term: 星海镇, category: 地点与区域, source_index: 0, source_quote: 星海镇}
+translation_rules:
+  - 优先使用项目确认的译名，区分普通动作和同名技能。
+candidate_selection:
+  prefer_nouns_and_adjectives: true
+  standalone_action_terms: [暴击, 反击]
+  verb_filter_categories: [卡牌与技能, 战斗与探索机制]

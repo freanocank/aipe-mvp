@@ -29,12 +29,17 @@ from app.services.web_search_service import (
 )
 
 
+from app.services.rag_service import RAGService
+
+
 class FakeRAGService:
+    search_collections = RAGService.search_collections
+
     def __init__(self, error: Exception | None = None):
         self.error = error
         self.calls: list[dict] = []
 
-    async def search(self, query, *, threshold, top_k, collection):
+    async def search(self, query, *, threshold, top_k, collection, source_lang, target_lang, exclude_disabled=False):
         self.calls.append(
             {
                 "query": query,
@@ -76,6 +81,7 @@ class FakeProjects:
             raise self.error
         return SimpleNamespace(
             qdrant_collection=self.collection,
+            rag_library_ids=None, source_lang="zh", target_lang="en", target_langs=("en",),
             web_search_prefix=self.prefix,
             allow_web_search=self.allow_web_search,
         )

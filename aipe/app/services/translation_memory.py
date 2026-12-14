@@ -24,6 +24,8 @@ class TMExactMatchResolver:
         *,
         collection: str | None,
         content_type: ContentType | None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
     ) -> list[TranslationResult | None]:
         if not sources:
             return []
@@ -32,6 +34,8 @@ class TMExactMatchResolver:
                 sources,
                 collection=collection,
                 top_k=1,
+                source_lang=source_lang,
+                target_lang=target_lang,
             )
         except Exception as exc:
             logger.warning("TM 精确匹配查询失败，降级为常规翻译: %s", exc)

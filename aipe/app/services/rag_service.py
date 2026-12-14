@@ -16,11 +16,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import uuid
 from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Iterable
 
 import jieba
 from qdrant_client import AsyncQdrantClient, models
@@ -28,8 +29,14 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.config import Settings
 from app.errors import TranslationError
-from app.schemas.rag import CorpusEntry, RAGSearchResult, status_to_rank, status_to_weight
+from app.schemas.rag import (
+    CorpusEntry,
+    RAGSearchResult,
+    status_to_rank,
+    status_to_weight,
+)
 from app.services.llm_service import LLMService
+from app.services.search_budget import bounded_search
 
 logger = logging.getLogger(__name__)
 
@@ -37,17 +44,57 @@ logger = logging.getLogger(__name__)
 # 与 (source, target) 一一对应的命名空间，保证不同部署/语料版本之间 ID 稳定。
 _ID_NAMESPACE = uuid.UUID("0a8c1d8c-5e22-4f7a-9a5e-9c6f4a2d3b11")
 
-# 入库批次大小：每批向 LLM 发一次 embedding 请求 + 一次 Qdrant upsert。
-_INGEST_BATCH_SIZE = 30
+# 入库批次大小与并发在 Settings 中配置（``rag_ingest_batch_size`` /
+# ``rag_ingest_concurrency``），可按 embedding 网关的限流情况用环境变量调整。
 
 # 命名向量名（与 collection schema 绑定，改名需重建 collection）
 _VEC_DENSE = "dense"
 _VEC_SPARSE = "sparse"
 _SOURCE_PAYLOAD_FIELD = "source"
+_SOURCE_LANG_PAYLOAD_FIELD = "source_lang"
+_TARGET_LANG_PAYLOAD_FIELD = "target_lang"
 _EXACT_SCROLL_PAGE_SIZE = 256
 
 # 仅保留 CJK / 英文 / 数字 token，过滤标点空白
 _TOKEN_KEEP = re.compile(r"[一-鿿0-9A-Za-z]+")
+
+
+def _language_conditions(
+    source_lang: str | None,
+    target_lang: str | None,
+) -> list[models.FieldCondition]:
+    conditions: list[models.FieldCondition] = []
+    if source_lang:
+        conditions.append(
+            models.FieldCondition(
+                key=_SOURCE_LANG_PAYLOAD_FIELD,
+                match=models.MatchValue(value=source_lang),
+            )
+        )
+    if target_lang:
+        conditions.append(
+            models.FieldCondition(
+                key=_TARGET_LANG_PAYLOAD_FIELD,
+                match=models.MatchValue(value=target_lang),
+            )
+        )
+    return conditions
+
+
+def _language_filter(
+    source_lang: str | None,
+    target_lang: str | None,
+    *,
+    exclude_disabled: bool = False,
+) -> models.Filter | None:
+    conditions = _language_conditions(source_lang, target_lang)
+    if not exclude_disabled:
+        return models.Filter(must=conditions) if conditions else None
+    # 停用的知识库文件保留向量与记录，但检索必须跳过它们。
+    must_not = [
+        models.FieldCondition(key="disabled", match=models.MatchValue(value=True))
+    ]
+    return models.Filter(must=conditions, must_not=must_not)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -94,7 +141,54 @@ class RAGDiagnostics:
     sparse_hits: int
 
 
-def _dedup_by_source_target(results: list[RAGSearchResult], top_k: int) -> list[RAGSearchResult]:
+def _cosine_similarity(left: list[float], right: list[float]) -> float | None:
+    """Return a UI-safe cosine score without treating a missing vector as RRF similarity."""
+    if not left or len(left) != len(right):
+        return None
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    left_norm = math.sqrt(sum(value * value for value in left))
+    right_norm = math.sqrt(sum(value * value for value in right))
+    if not left_norm or not right_norm:
+        return None
+    similarity = dot / (left_norm * right_norm)
+    if not math.isfinite(similarity):
+        return None
+    return round(max(0.0, min(1.0, similarity)), 6)
+
+
+def _dense_vector(point: object) -> list[float] | None:
+    vectors = getattr(point, "vector", None)
+    if not isinstance(vectors, dict):
+        return None
+    dense = vectors.get(_VEC_DENSE)
+    if not isinstance(dense, list) or not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in dense
+    ):
+        return None
+    return [float(value) for value in dense]
+
+
+def _search_result(point: object, dense_vec: list[float]) -> RAGSearchResult:
+    payload = getattr(point, "payload", None) or {}
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    return RAGSearchResult(
+        source=str(payload.get("source", "")),
+        target=str(payload.get("target", "")),
+        score=float(getattr(point, "score", 0.0)),
+        similarity=_cosine_similarity(dense_vec, _dense_vector(point) or []),
+        status=payload.get("status") or None,
+        content=payload.get("content") or None,
+        context=payload.get("context") or None,
+        metadata=metadata,
+    )
+
+
+def _dedup_by_source_target(
+    results: list[RAGSearchResult], top_k: int
+) -> list[RAGSearchResult]:
     """对 RRF 结果按 (source, target) 去重，再按加权分排序。
 
     去重规则（相同 source + target）：
@@ -124,7 +218,9 @@ def _dedup_by_source_target(results: list[RAGSearchResult], top_k: int) -> list[
     )[:top_k]
 
 
-def _dedup_exact_matches(results: list[RAGSearchResult], top_k: int) -> list[RAGSearchResult]:
+def _dedup_exact_matches(
+    results: list[RAGSearchResult], top_k: int
+) -> list[RAGSearchResult]:
     """精确 source 命中结果去重排序。
 
     精确采用 TM 时，语义相似度已经是 100% source match；排序只看 TM 质量等级，
@@ -134,7 +230,9 @@ def _dedup_exact_matches(results: list[RAGSearchResult], top_k: int) -> list[RAG
     for r in results:
         target_key = r.target.strip()
         existing = best_by_target.get(target_key)
-        if existing is None or status_to_rank(r.status) < status_to_rank(existing.status):
+        if existing is None or status_to_rank(r.status) < status_to_rank(
+            existing.status
+        ):
             best_by_target[target_key] = r
     return sorted(
         best_by_target.values(),
@@ -232,6 +330,22 @@ class RAGService:
             logger.info("RAG hybrid collection 已存在: %s", collection)
             self._collection_ready.add(collection)
 
+    async def _read_collection_size(self, collection: str) -> int | None:
+        """Reads never create collections or probe the embedding provider."""
+        try:
+            info = await self._client.get_collection(collection)
+        except UnexpectedResponse as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        if getattr(info, "points_count", None) == 0:
+            return None
+        vectors = info.config.params.vectors
+        sparse = info.config.params.sparse_vectors
+        if not isinstance(vectors, dict) or _VEC_DENSE not in vectors or not sparse or _VEC_SPARSE not in sparse:
+            raise TranslationError("语料库格式不兼容，请重新导入语料")
+        return vectors[_VEC_DENSE].size
+
     async def _ensure_source_payload_index(self, collection: str) -> None:
         if collection in self._source_index_ready:
             return
@@ -240,17 +354,23 @@ class RAGService:
                 return
             info = await self._client.get_collection(collection)
             payload_schema = getattr(info, "payload_schema", None) or {}
-            if _SOURCE_PAYLOAD_FIELD not in payload_schema:
+            for field in (
+                _SOURCE_PAYLOAD_FIELD,
+                _SOURCE_LANG_PAYLOAD_FIELD,
+                _TARGET_LANG_PAYLOAD_FIELD,
+            ):
+                if field in payload_schema:
+                    continue
                 await self._client.create_payload_index(
                     collection_name=collection,
-                    field_name=_SOURCE_PAYLOAD_FIELD,
+                    field_name=field,
                     field_schema=models.PayloadSchemaType.KEYWORD,
                     wait=True,
                 )
                 logger.info(
                     "RAG payload index 已创建: collection=%s field=%s type=keyword",
                     collection,
-                    _SOURCE_PAYLOAD_FIELD,
+                    field,
                 )
             self._source_index_ready.add(collection)
 
@@ -285,13 +405,17 @@ class RAGService:
         entries: list[CorpusEntry] | Iterable[CorpusEntry],
         *,
         collection: str | None = None,
-        batch_size: int = _INGEST_BATCH_SIZE,
+        batch_size: int | None = None,
+        wait: bool = False,
         progress_cb=None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
     ) -> int:
         """批量入库双语语料，返回成功入库条数。
 
-        每批同时写入 dense 向量与 sparse 向量。
-        ``collection`` 不填则用默认 collection。
+        每批同时写入 dense 向量与 sparse 向量。多个批次通过信号量并发执行：
+        embedding 网关的往返延迟（约 1~2 秒/次）远大于 Qdrant 写入，串行会
+        让大语料耗时线性膨胀并撞上上层网关超时。
         """
         coll = collection or self.collection
         items = [e for e in entries if e.source and e.target]
@@ -300,46 +424,90 @@ class RAGService:
 
         await self._ensure_collection(coll)
 
+        settings = self.settings
+        size = batch_size or settings.rag_ingest_batch_size
+        size = max(1, size)
+        concurrency = max(1, settings.rag_ingest_concurrency)
         total = len(items)
-        done = 0
-        for start in range(0, total, batch_size):
-            batch = items[start : start + batch_size]
-            sources = [e.source for e in batch]
-            try:
-                vectors = await self.llm_svc.embed_batch(sources)
-            except TranslationError:
-                raise
-            except Exception as exc:
-                raise TranslationError(f"[ERROR: AI_FAIL] embed_batch: {exc}") from exc
+        batches = [items[start : start + size] for start in range(0, total, size)]
 
-            points = [
-                models.PointStruct(
-                    # UUID 三元组：同一 (source, target) 允许因 status 不同而共存；
-                    # 相同 (source, target, status) 重复上传幂等覆盖。
-                    id=str(uuid.uuid5(_ID_NAMESPACE, f"{e.source}\x1f{e.target}\x1f{e.status or ''}")),
-                    vector={
-                        _VEC_DENSE: vec,
-                        _VEC_SPARSE: _to_sparse(e.source),
-                    },
-                    payload={
+        done = 0
+        done_lock = asyncio.Lock()
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def _index_batch(batch: list[CorpusEntry]) -> None:
+            nonlocal done
+            sources = [e.source for e in batch]
+            async with semaphore:
+                try:
+                    vectors = await self.llm_svc.embed_batch(sources)
+                except TranslationError:
+                    raise
+                except Exception as exc:
+                    raise TranslationError(f"[ERROR: AI_FAIL] embed_batch: {exc}") from exc
+
+                points = []
+                for e, vec in zip(batch, vectors, strict=True):
+                    identity = (
+                        e.idempotency_key
+                        or f"{source_lang or ''}\x1f{target_lang or ''}\x1f"
+                        f"{e.source}\x1f{e.target}\x1f{e.status or ''}"
+                    )
+                    payload = {
                         "source": e.source,
                         "target": e.target,
+                        **({"source_lang": source_lang} if source_lang else {}),
+                        **({"target_lang": target_lang} if target_lang else {}),
                         **({"context": e.context} if e.context else {}),
-                        **({"status": e.status, "priority_rank": status_to_rank(e.status)} if e.status else {}),
-                    },
+                        **(
+                            {"status": e.status, "priority_rank": status_to_rank(e.status)}
+                            if e.status
+                            else {}
+                        ),
+                        **({"metadata": e.metadata} if e.metadata else {}),
+                    }
+                    if e.metadata.get("kind") == "knowledge_chunk":
+                        payload["content"] = e.source
+                        payload["disabled"] = bool(e.metadata.get("disabled", False))
+                    points.append(
+                        models.PointStruct(
+                            # UUID 三元组：同一 (source, target) 允许因 status 不同而共存；
+                            # 相同 (source, target, status) 重复上传幂等覆盖。
+                            id=str(uuid.uuid5(_ID_NAMESPACE, identity)),
+                            vector={
+                                _VEC_DENSE: vec,
+                                _VEC_SPARSE: _to_sparse(e.source),
+                            },
+                            payload=payload,
+                        )
+                    )
+                await self._client.upsert(
+                    collection_name=coll,
+                    points=points,
+                    wait=wait,
                 )
-                for e, vec in zip(batch, vectors)
-            ]
-            await self._client.upsert(
-                collection_name=coll,
-                points=points,
-                wait=False,
-            )
-            done += len(batch)
-            if progress_cb is not None:
-                progress_cb(done, total)
+            async with done_lock:
+                done += len(batch)
+                if progress_cb is not None:
+                    progress_cb(done, total)
 
-        logger.info("RAG 入库完成: total=%d collection=%s", done, coll)
+        tasks = [asyncio.create_task(_index_batch(batch)) for batch in batches]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # 任一批次失败时不再继续烧 embedding 配额，等在飞的批次收尾后原样抛出。
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        logger.info(
+            "RAG 入库完成: total=%d collection=%s batch_size=%d concurrency=%d",
+            done,
+            coll,
+            size,
+            concurrency,
+        )
         return done
 
     # ---------- 检索 ----------
@@ -350,6 +518,8 @@ class RAGService:
         *,
         collection: str | None = None,
         top_k: int | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
     ) -> list[RAGSearchResult]:
         """按 payload.source 做完全一致匹配，不调用 embedding。
 
@@ -364,6 +534,8 @@ class RAGService:
             [exact_source],
             collection=collection,
             top_k=top_k,
+            source_lang=source_lang,
+            target_lang=target_lang,
         )
         return matches[exact_source]
 
@@ -373,10 +545,14 @@ class RAGService:
         *,
         collection: str | None = None,
         top_k: int | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
     ) -> dict[str, list[RAGSearchResult]]:
         """批量查询完全一致的 payload.source；分页收齐后再按 TM 质量排序。"""
         exact_sources = list(
-            dict.fromkeys((source or "").strip() for source in sources if (source or "").strip())
+            dict.fromkeys(
+                (source or "").strip() for source in sources if (source or "").strip()
+            )
         )
         if not exact_sources:
             return {}
@@ -393,16 +569,16 @@ class RAGService:
         }
         offset = None
         while True:
+            must = [
+                models.FieldCondition(
+                    key=_SOURCE_PAYLOAD_FIELD,
+                    match=models.MatchAny(any=exact_sources),
+                )
+            ]
+            must.extend(_language_conditions(source_lang, target_lang))
             points, next_offset = await self._client.scroll(
                 collection_name=coll,
-                scroll_filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key=_SOURCE_PAYLOAD_FIELD,
-                            match=models.MatchAny(any=exact_sources),
-                        )
-                    ]
-                ),
+                scroll_filter=models.Filter(must=must),
                 limit=_EXACT_SCROLL_PAGE_SIZE,
                 offset=offset,
                 with_payload=True,
@@ -419,6 +595,7 @@ class RAGService:
                         source=matched_source,
                         target=str(target),
                         score=1.0,
+                        similarity=1.0,
                         status=payload.get("status") or None,
                     )
                 )
@@ -435,12 +612,16 @@ class RAGService:
             for source in exact_sources
         }
 
+    @bounded_search
     async def search(
         self,
         query: str,
         threshold: float | None = None,
         top_k: int | None = None,
         collection: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
+        exclude_disabled: bool = False,
     ) -> list[RAGSearchResult]:
         """混合检索：dense 召回 + BM25 召回 → RRF 融合 → 返回 Top-K。
 
@@ -451,7 +632,9 @@ class RAGService:
             return []
 
         coll = collection or self.collection
-        await self._ensure_collection(coll)
+        expected_size = await self._read_collection_size(coll)
+        if expected_size is None:
+            return []
 
         thr = self.dense_threshold if threshold is None else threshold
         k = self.top_k if top_k is None else top_k
@@ -462,6 +645,9 @@ class RAGService:
             raise
         except Exception as exc:
             raise TranslationError(f"[ERROR: AI_FAIL] embed: {exc}") from exc
+
+        if len(dense_vec) != expected_size:
+            raise TranslationError("资料向量维度与当前模型不一致，请重新导入语料")
 
         sparse_vec = _to_sparse(query)
 
@@ -486,26 +672,84 @@ class RAGService:
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=fetch_limit,
+            query_filter=_language_filter(
+                source_lang, target_lang, exclude_disabled=exclude_disabled
+            ),
             with_payload=True,
+            with_vectors=[_VEC_DENSE],
         )
 
-        raw = [
-            RAGSearchResult(
-                source=str((h.payload or {}).get("source", "")),
-                target=str((h.payload or {}).get("target", "")),
-                score=float(h.score),
-                status=(h.payload or {}).get("status") or None,
-            )
-            for h in resp.points
-        ]
+        raw = [_search_result(point, dense_vec) for point in resp.points]
         return _dedup_by_source_target(raw, k)
 
+    async def search_collections(
+        self,
+        query: str,
+        collections: Sequence[str],
+        *,
+        threshold: float | None = None,
+        top_k: int | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
+        exclude_disabled: bool = False,
+    ) -> list[RAGSearchResult]:
+        """在多个 collection 上检索，按分数合并后取 Top-K。
+
+        一个项目可以勾选多个语料库（``ProjectProfile.rag_library_ids``）。逐个查
+        再合并，而不是把所有人的向量倒进一个库——库是共享资产，各有各的归属。
+
+        并发发出：库之间没有依赖，串行查会把延迟叠加成 N 倍。单个库失败只记一条
+        日志并跳过，不让一个坏库把整次检索拖没。
+        """
+        targets = [item for item in dict.fromkeys(collections) if item]
+        if not targets or not query or not query.strip():
+            return []
+        if len(targets) == 1:
+            return await self.search(
+                query,
+                threshold=threshold,
+                top_k=top_k,
+                collection=targets[0],
+                source_lang=source_lang,
+                target_lang=target_lang,
+                exclude_disabled=exclude_disabled,
+            )
+        k = self.top_k if top_k is None else top_k
+        outcomes = await asyncio.gather(
+            *(
+                self.search(
+                    query,
+                    threshold=threshold,
+                    top_k=k,
+                    collection=collection,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    exclude_disabled=exclude_disabled,
+                )
+                for collection in targets
+            ),
+            return_exceptions=True,
+        )
+        if all(isinstance(outcome, BaseException) for outcome in outcomes):
+            raise TranslationError("参考资料检索失败，请稍后重试") from outcomes[0]
+        merged: list[RAGSearchResult] = []
+        for collection, outcome in zip(targets, outcomes):
+            if isinstance(outcome, BaseException):
+                logger.warning("多库检索跳过 %s: %s", collection, outcome)
+                continue
+            merged.extend(outcome)
+        merged.sort(key=lambda item: item.score, reverse=True)
+        return merged[:k]
+
+    @bounded_search
     async def search_with_diagnostics(
         self,
         query: str,
         threshold: float | None = None,
         top_k: int | None = None,
         collection: str | None = None,
+        source_lang: str | None = None,
+        target_lang: str | None = None,
     ) -> tuple[list[RAGSearchResult], RAGDiagnostics]:
         """混合检索 + 诊断信息（dense top1 / sparse 命中数）。
 
@@ -520,7 +764,9 @@ class RAGService:
             return [], RAGDiagnostics(dense_top1=None, sparse_hits=0)
 
         coll = collection or self.collection
-        await self._ensure_collection(coll)
+        expected_size = await self._read_collection_size(coll)
+        if expected_size is None:
+            return [], RAGDiagnostics(dense_top1=None, sparse_hits=0)
 
         thr = self.dense_threshold if threshold is None else threshold
         k = self.top_k if top_k is None else top_k
@@ -532,8 +778,12 @@ class RAGService:
         except Exception as exc:
             raise TranslationError(f"[ERROR: AI_FAIL] embed: {exc}") from exc
 
+        if len(dense_vec) != expected_size:
+            raise TranslationError("资料向量维度与当前模型不一致，请重新导入语料")
+
         sparse_vec = _to_sparse(query)
         fetch_limit = max(k * 3, k + 10)
+        language_filter = _language_filter(source_lang, target_lang)
 
         fusion_task = self._client.query_points(
             collection_name=coll,
@@ -552,13 +802,16 @@ class RAGService:
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=fetch_limit,
+            query_filter=language_filter,
             with_payload=True,
+            with_vectors=[_VEC_DENSE],
         )
         dense_diag_task = self._client.query_points(
             collection_name=coll,
             query=dense_vec,
             using=_VEC_DENSE,
             limit=1,
+            query_filter=language_filter,
             with_payload=False,
         )
         sparse_diag_task = self._client.query_points(
@@ -566,6 +819,7 @@ class RAGService:
             query=sparse_vec,
             using=_VEC_SPARSE,
             limit=self.sparse_prefetch,
+            query_filter=language_filter,
             with_payload=False,
         )
 
@@ -573,15 +827,7 @@ class RAGService:
             fusion_task, dense_diag_task, sparse_diag_task
         )
 
-        raw = [
-            RAGSearchResult(
-                source=str((h.payload or {}).get("source", "")),
-                target=str((h.payload or {}).get("target", "")),
-                score=float(h.score),
-                status=(h.payload or {}).get("status") or None,
-            )
-            for h in fusion_resp.points
-        ]
+        raw = [_search_result(point, dense_vec) for point in fusion_resp.points]
         refs = _dedup_by_source_target(raw, k)
 
         dense_top1 = float(dense_resp.points[0].score) if dense_resp.points else None
@@ -597,6 +843,45 @@ class RAGService:
         res = await self._client.count(collection_name=coll, exact=True)
         return int(res.count)
 
+    async def list_collections(self) -> list[dict]:
+        """List Qdrant collections without creating or mutating any collection."""
+        response = await self._client.get_collections()
+        items: list[dict] = []
+        for collection in sorted(response.collections, key=lambda item: item.name):
+            try:
+                info = await self._client.get_collection(collection.name)
+                vectors_cfg = info.config.params.vectors
+                sparse_cfg = info.config.params.sparse_vectors
+                compatible = (
+                    isinstance(vectors_cfg, dict)
+                    and _VEC_DENSE in vectors_cfg
+                    and bool(sparse_cfg)
+                    and _VEC_SPARSE in sparse_cfg
+                )
+                raw_status = getattr(info, "status", "unknown")
+                status_value = getattr(raw_status, "value", str(raw_status))
+                items.append(
+                    {
+                        "name": collection.name,
+                        "points_count": int(getattr(info, "points_count", 0) or 0),
+                        "status": status_value,
+                        "compatible": compatible,
+                    }
+                )
+            except Exception as exc:
+                logger.warning(
+                    "读取 Qdrant collection 状态失败: %s: %s", collection.name, exc
+                )
+                items.append(
+                    {
+                        "name": collection.name,
+                        "points_count": 0,
+                        "status": "error",
+                        "compatible": False,
+                    }
+                )
+        return items
+
     async def reset_collection(self, collection: str | None = None) -> None:
         """删除并重建 collection（CLI 入库脚本可选调用，谨慎使用）。"""
         coll = collection or self.collection
@@ -608,6 +893,104 @@ class RAGService:
         self._collection_ready.discard(coll)
         self._source_index_ready.discard(coll)
         await self._ensure_collection(coll)
+
+    async def delete_collection(self, collection: str) -> bool:
+        """Delete a managed collection without recreating it."""
+        try:
+            deleted = await self._client.delete_collection(collection)
+        except UnexpectedResponse as exc:
+            if getattr(exc, "status_code", None) == 404:
+                deleted = False
+            else:
+                raise
+        self._collection_ready.discard(collection)
+        self._source_index_ready.discard(collection)
+        return bool(deleted)
+
+    async def read_knowledge_file_points(self, collection: str, *, file_id: str, with_vectors: bool = False) -> list:
+        points = []
+        offset = None
+        while True:
+            page, next_offset = await self._client.scroll(
+                collection_name=collection,
+                scroll_filter=models.Filter(must=[models.FieldCondition(key="metadata.file_id", match=models.MatchValue(value=file_id))]),
+                with_payload=True, with_vectors=with_vectors, limit=256, offset=offset,
+            )
+            points.extend(page)
+            if next_offset is None:
+                return points
+            if next_offset == offset:
+                raise TranslationError("知识库正文分页未推进")
+            offset = next_offset
+
+    async def restore_knowledge_file_points(self, collection: str, *, file_id: str, points: list) -> None:
+        await self.delete_knowledge_file_points(collection, file_id=file_id)
+        if points:
+            await self._client.upsert(collection_name=collection, points=[models.PointStruct(id=item.id, vector=item.vector, payload=item.payload) for item in points], wait=True)
+
+    async def delete_knowledge_file_points(self, collection: str, *, file_id: str, from_chunk: int | None = None) -> bool:
+        """Remove every knowledge chunk that came from one uploaded file.
+
+        Knowledge chunks carry ``metadata.file_id``, so a payload filter removes
+        exactly that file's vectors and leaves the rest of the collection intact.
+        Returns ``False`` when the collection itself is already gone.
+        """
+
+        if not file_id:
+            raise ValueError("file_id is required")
+        selector = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="metadata.file_id",
+                    match=models.MatchValue(value=file_id),
+                )
+            ]
+        )
+        if from_chunk is not None:
+            selector.must.append(models.FieldCondition(key="metadata.chunk_index", range=models.Range(gte=from_chunk)))
+        try:
+            await self._client.delete(
+                collection_name=collection,
+                points_selector=models.FilterSelector(filter=selector),
+                wait=True,
+            )
+        except UnexpectedResponse as exc:
+            if getattr(exc, "status_code", None) == 404:
+                return False
+            raise
+        return True
+
+    async def set_knowledge_file_disabled(
+        self, collection: str, *, file_id: str, disabled: bool
+    ) -> bool:
+        """Flip the retrieval flag on one uploaded file's chunks.
+
+        Disabling keeps the registry record and the vectors, but marks every
+        chunk so retrieval skips it; re-enabling is the same call in reverse.
+        """
+
+        if not file_id:
+            raise ValueError("file_id is required")
+        selector = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="metadata.file_id",
+                    match=models.MatchValue(value=file_id),
+                )
+            ]
+        )
+        try:
+            await self._client.set_payload(
+                collection_name=collection,
+                payload={"disabled": disabled},
+                points=selector,
+                wait=True,
+            )
+        except UnexpectedResponse as exc:
+            if getattr(exc, "status_code", None) == 404:
+                return False
+            raise
+        return True
 
     async def aclose(self) -> None:
         if self._client_instance is None:
@@ -643,9 +1026,17 @@ def reset_rag_service() -> None:
     _singleton = None
 
 
+async def close_rag_service() -> None:
+    global _singleton
+    if _singleton is not None:
+        await _singleton.aclose()
+        _singleton = None
+
+
 __all__ = [
     "RAGDiagnostics",
     "RAGService",
+    "close_rag_service",
     "get_rag_service",
     "reset_rag_service",
 ]

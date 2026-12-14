@@ -8,7 +8,7 @@ import json
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
 from app.schemas.web_search import WebSearchResult
-from app.services.rag_service import RAGDiagnostics
+from app.services.rag_service import RAGDiagnostics, RAGService
 from app.services.style_guide_service import StyleGuideService
 from app.services.terminology_service import TerminologyService
 from app.services.translation_pipeline import TranslationPipeline
@@ -44,6 +44,9 @@ class FakeLLM:
 
 
 class FakeRAG:
+    collection = "default"
+    search_collections = RAGService.search_collections
+
     def __init__(
         self,
         results: list[RAGSearchResult] | None = None,
@@ -67,7 +70,7 @@ class FakeRAG:
         self._diag_by_query = diagnostics_by_query or {}
         self.collection_calls: list[str | None] = []
 
-    async def search(self, query, threshold=None, top_k=None, collection=None):
+    async def search(self, query, threshold=None, top_k=None, collection=None, *, source_lang=None, target_lang=None, exclude_disabled=False):
         self.calls.append((query, threshold, top_k))
         self.collection_calls.append(collection)
         if self._raise:
@@ -76,7 +79,7 @@ class FakeRAG:
             return list(self._by_query[query])
         return list(self._results)
 
-    async def search_with_diagnostics(self, query, threshold=None, top_k=None, collection=None):
+    async def search_with_diagnostics(self, query, threshold=None, top_k=None, collection=None, *, source_lang=None, target_lang=None, exclude_disabled=False):
         self.calls.append((query, threshold, top_k))
         self.collection_calls.append(collection)
         self.diag_calls.append(query)
@@ -86,14 +89,14 @@ class FakeRAG:
         diagnostics = self._diag_by_query.get(query, self._diag_default)
         return results, diagnostics
 
-    async def find_exact_source_matches(self, source, collection=None, top_k=None):
+    async def find_exact_source_matches(self, source, collection=None, top_k=None, *, source_lang=None, target_lang=None):
         self.exact_calls.append((source, collection, top_k))
         self.collection_calls.append(collection)
         if self._raise:
             raise self._raise
         return list(self._exact_by_query.get(source, []))[: top_k or self.top_k]
 
-    async def find_exact_source_matches_many(self, sources, collection=None, top_k=None):
+    async def find_exact_source_matches_many(self, sources, collection=None, top_k=None, *, source_lang=None, target_lang=None):
         source_list = list(sources)
         self.exact_batch_calls.append((source_list, collection, top_k))
         self.collection_calls.append(collection)

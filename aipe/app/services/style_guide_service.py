@@ -1,4 +1,4 @@
-"""风格指南服务：加载 TXT/MD，注入 System Prompt。
+"""风格指南服务：加载 TXT/MD/DOCX，注入 System Prompt。
 
 设计参考技术设计文档 §5.4。风格指南作为 **System Prompt 级别规则** 注入每次 LLM 调用，
 优先级高于术语表 / RAG 参考 / 待译文本。
@@ -17,6 +17,7 @@ from enum import Enum
 from pathlib import Path
 
 from app.errors import StyleGuideError
+from app.utils.file_parser import parse_style_guide_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +113,9 @@ _DEFAULT_SYSTEM_PROMPT = (
     "你必须严格遵守以下规则。"
 )
 
-_SUPPORTED_SUFFIXES = {".txt", ".md", ".markdown"}
+_SUPPORTED_SUFFIXES = {".txt", ".md", ".markdown", ".docx"}
+# 启动期自动加载的探测优先级：.md 优先，.docx 兜底。
+_SUFFIX_PRIORITY = (".md", ".markdown", ".txt", ".docx")
 
 
 class StyleGuideService:
@@ -144,7 +147,7 @@ class StyleGuideService:
         )
 
     def load_from_dir(self, dir_path: str | Path) -> bool:
-        """启动期便利方法：从目录中挑选第一个 .md/.txt 文件加载。
+        """启动期便利方法：从目录中挑选第一个 .md/.markdown/.txt/.docx 文件加载。
 
         返回是否加载成功。目录不存在或无支持文件时返回 False，不抛异常，
         以保证服务可在没有风格指南的情况下启动。
@@ -152,21 +155,19 @@ class StyleGuideService:
         d = Path(dir_path)
         if not d.exists() or not d.is_dir():
             return False
-        # 优先 .md，其次 .markdown，再次 .txt；文件名升序，结果稳定。
+        # 优先 .md，其次 .markdown、.txt，最后 .docx；同一扩展名内文件名升序，结果稳定。
         candidates: list[Path] = []
-        for suffix in (".md", ".markdown", ".txt"):
-            candidates.extend(sorted(d.glob(f"*{suffix}")))
+        for suffix in _SUFFIX_PRIORITY:
+            if suffix in _SUPPORTED_SUFFIXES:
+                candidates.extend(sorted(d.glob(f"*{suffix}")))
         if not candidates:
             return False
 
         path = candidates[0]
         try:
-            raw = path.read_bytes()
-            text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").strip()
-        except (OSError, UnicodeDecodeError) as exc:
+            text = parse_style_guide_bytes(path.read_bytes(), path.name)
+        except (OSError, StyleGuideError) as exc:
             logger.warning("启动期加载风格指南失败 %s: %s", path, exc)
-            return False
-        if not text:
             return False
 
         self.load(text, filename=path.name)

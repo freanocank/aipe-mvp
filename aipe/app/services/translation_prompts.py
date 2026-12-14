@@ -9,6 +9,10 @@ from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
 from app.schemas.translate import TranslationResult
 from app.schemas.web_search import WebSearchResult
+from app.services.language_prompts import (
+    language_default_rules_section,
+    language_preference_section,
+)
 from app.services.project_service import ProjectProfile
 from app.services.style_guide_service import (
     ContentType,
@@ -18,12 +22,12 @@ from app.services.style_guide_service import (
 )
 from app.services.translation_memory import format_locked_tm_section
 
-
 BASE_SYSTEM = (
     "你是一名专业的游戏本地化译者，负责按项目语言方向翻译游戏文本。\n"
     "请遵守以下要求：\n\n"
     "## 翻译要求\n"
     "1. 术语参考段按文本功能使用：UI、任务、道具、技能、系统规则等功能性文本优先保持术语一致；剧情、口语、邮件、外观描述等叙事性文本应结合语境取舍，不要把术语表当作逐字替换表\n"
+    "1.1 同一原文给出多个候选译法时，说明它来自多张术语表或不同语境；请判断当前语境最适合的一个，不要机械取第一个，并在 reason 里说明取舍依据\n"
     "2. RAG 参考例句反映游戏内同类语境的真实译法，请结合相似度分数与上下文综合参考\n"
     "3. 遵守项目背景、风格指南和文本功能要求，保持目标语自然准确\n"
     "4. 按照下方输出格式要求输出，不要输出格式外的额外内容\n"
@@ -66,10 +70,13 @@ _LANGUAGE_NAMES = {
     "FR-FR": "French",
     "JA": "Japanese",
     "JP": "Japanese",
+    "KO": "Korean",
     "RU": "Russian",
     "PT": "Portuguese",
     "ES": "Spanish",
+    "TR": "Turkish",
     "TH": "Thai",
+    "ID": "Indonesian",
 }
 
 
@@ -84,9 +91,11 @@ def build_single_messages(
     target_lang: str,
     web_refs: list[WebSearchResult] | None = None,
     project_context: str = "",
+    protected_tokens: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    system = style_guide_svc.build_system_prompt_for_type(base_system, content_type)
+    system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
     parts = _reference_sections(term_matches, references, web_refs, project_context)
+    parts.extend(_protected_section([protected_tokens or []]))
     parts.extend(
         [
             format_feedback_rules(content_type, target_lang),
@@ -116,8 +125,9 @@ def build_group_messages(
     web_refs: list[WebSearchResult] | None = None,
     locked_tm_results: list[TranslationResult | None] | None = None,
     project_context: str = "",
+    protected_tokens: list[list[str]] | None = None,
 ) -> list[dict[str, str]]:
-    system = style_guide_svc.build_system_prompt_for_type(base_system, content_type)
+    system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
     intro_lines = [
         f"以下 {len(sources)} 句源文本结构高度一致，请使用**完全一致的目标语句式**翻译。",
         "仅替换变量部分；句式骨架（前后缀、连接词、标点风格、大小写）必须 1:1 对应，"
@@ -127,6 +137,7 @@ def build_group_messages(
         intro_lines.append(f"识别出的共有结构提示：`{template_hint}`")
 
     parts = ["## 整组翻译任务", "\n".join(intro_lines)]
+    parts.extend(_protected_section(protected_tokens or [[] for _ in sources]))
     parts.extend(_reference_sections(term_matches, references, web_refs, project_context))
     locked_section = format_locked_tm_section(locked_tm_results or [])
     if locked_section:
@@ -162,8 +173,9 @@ def build_dialog_messages(
     web_refs: list[WebSearchResult] | None = None,
     locked_tm_results: list[TranslationResult | None] | None = None,
     project_context: str = "",
+    protected_tokens: list[list[str]] | None = None,
 ) -> list[dict[str, str]]:
-    system = style_guide_svc.build_system_prompt_for_type(base_system, content_type)
+    system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
     header = [f"以下是一段游戏内连续对话，共 {len(sources)} 句，按对话发生顺序列出。"]
     if dialog_id:
         header.append(f"对话编号：{dialog_id}。")
@@ -177,6 +189,7 @@ def build_dialog_messages(
     )
 
     parts = ["## 对话翻译任务", "\n".join(header)]
+    parts.extend(_protected_section(protected_tokens or [[] for _ in sources]))
     parts.extend(_reference_sections(term_matches, references, web_refs, project_context))
     locked_section = format_locked_tm_section(locked_tm_results or [])
     if locked_section:
@@ -222,9 +235,26 @@ def base_system_for_project(profile: ProjectProfile, prompt_notes: str = "") -> 
         project_lines.append(f"背景与语气：{profile.background}")
     if project_lines:
         parts.append("## 项目背景\n" + "\n".join(project_lines))
+    language_preferences = language_preference_section(
+        profile.target_lang,
+        profile.language_preferences,
+    )
+    if language_preferences:
+        parts.append(language_preferences)
     if prompt_notes:
         parts.append("## 项目补充提示\n" + prompt_notes)
     return "\n\n".join(parts)
+
+
+def _system_with_language_rules(
+    style_guide_svc: StyleGuideService,
+    base_system: str,
+    content_type: ContentType,
+    target_lang: str,
+) -> str:
+    styled = style_guide_svc.build_system_prompt_for_type(base_system, content_type)
+    default_rules = language_default_rules_section(target_lang)
+    return f"{styled}\n\n{default_rules}" if default_rules else styled
 
 
 def format_feedback_rules(content_type: ContentType, target_lang: str = "en") -> str:
@@ -323,6 +353,20 @@ def _reference_sections(
     return parts
 
 
+def _protected_section(tokens_by_text: list[list[str]]) -> list[str]:
+    if not any(tokens_by_text):
+        return []
+    lines = [
+        "下列 Tag/变量必须在对应译文中原样、等量、按所列顺序保留；不得翻译、改写、增加或删除："
+    ]
+    for index, tokens in enumerate(tokens_by_text, 1):
+        if tokens:
+            lines.append(f"{index}. " + " → ".join(f"`{token}`" for token in tokens))
+        else:
+            lines.append(f"{index}. （无）")
+    return ["## 强制 Tag 保护约束", "\n".join(lines)]
+
+
 def _messages(system: str, parts: list[str]) -> list[dict[str, str]]:
     return [
         {"role": "system", "content": system},
@@ -330,11 +374,28 @@ def _messages(system: str, parts: list[str]) -> list[dict[str, str]]:
     ]
 
 
+_MULTI_CANDIDATE_NOTE = (
+    "（同一原文有多个候选译法，来自不同术语表；"
+    "请按当前语境选最合适的一个，并在 reason 里说明取舍依据）"
+)
+
+
 def _format_term_section(term_matches: list[TermEntry]) -> str:
-    lines: list[str] = []
+    grouped: dict[str, list[TermEntry]] = {}
     for entry in term_matches:
-        category = f"（{entry.category}）" if entry.category else ""
-        lines.append(f'- 「{entry.source}」{category} → "{entry.target}"')
+        grouped.setdefault(entry.source, []).append(entry)
+
+    lines: list[str] = []
+    for source, entries in grouped.items():
+        category = f"（{entries[0].category}）" if entries[0].category else ""
+        if len(entries) == 1:
+            lines.append(f'- 「{source}」{category} → "{entries[0].target}"')
+            continue
+        candidates = "; ".join(
+            f'"{entry.target}"' + (f'[{entry.table}]' if entry.table else "")
+            for entry in entries
+        )
+        lines.append(f"- 「{source}」{category} → {candidates} {_MULTI_CANDIDATE_NOTE}")
     return "\n".join(lines)
 
 

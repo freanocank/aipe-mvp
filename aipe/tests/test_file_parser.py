@@ -7,6 +7,7 @@ import json
 
 import pandas as pd
 import pytest
+from openpyxl import Workbook
 
 from app.utils.file_parser import parse_text_bytes
 
@@ -343,3 +344,27 @@ def test_project_workbook_layout_selects_sheet_ranges_and_dialog_metadata():
             "time": 7.0,
         },
     ]
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_all_visible_translation_sheets_or_named_error(invalid):
+    book = Workbook()
+    book.active.append(["index", "source", "target"])
+    book.active.append([1, "First line", ""])
+    second = book.create_sheet("Dialogue")
+    second.append([None, None])
+    second.append(["tr", "wrong" if invalid else "en"])
+    second.append(["unrelated", "Second line"])
+    book.active = second
+    book.create_sheet("Empty")
+    hidden = book.create_sheet("Internal")
+    hidden.sheet_state = "hidden"
+    hidden.append(["source"])
+    hidden.append(["Private"])
+    stream = io.BytesIO()
+    book.save(stream)
+    if invalid:
+        with pytest.raises(ValueError, match="Dialogue"):
+            parse_text_bytes(stream.getvalue(), "demo.xlsx", source_lang="en")
+    else:
+        items = parse_text_bytes(stream.getvalue(), "demo.xlsx", source_lang="en")
+        assert [item["source"] for item in items] == ["First line", "Second line"]

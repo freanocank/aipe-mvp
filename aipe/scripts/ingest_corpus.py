@@ -31,6 +31,7 @@ from app.config import get_settings
 from app.dependencies import get_llm_service
 from app.schemas.rag import CorpusEntry
 from app.services.rag_service import RAGService
+from app.services.languages import resolve_optional_language_pair
 
 logging.basicConfig(
     level=logging.INFO,
@@ -109,6 +110,7 @@ def _save_progress(path: Path, state: dict) -> None:
 
 
 async def _run(args: argparse.Namespace) -> None:
+    source_lang, target_lang = resolve_optional_language_pair(args.source_lang, args.target_lang)
     settings = get_settings()
     llm_svc = get_llm_service()
     svc = RAGService(settings, llm_svc)
@@ -134,6 +136,9 @@ async def _run(args: argparse.Namespace) -> None:
         state = {"completed_offset": 0, "indexed": 0}
     start_offset: int = int(state.get("completed_offset", 0))
     cumulative_indexed: int = int(state.get("indexed", 0))
+    if start_offset and (state.get("source_lang"), state.get("target_lang")) != (source_lang, target_lang):
+        await svc.aclose()
+        raise ValueError("进度文件缺少语言对或语言对不一致，请检查旧库并另选 --progress")
     if start_offset >= total:
         logger.info("进度文件显示已全部完成 (%d/%d)，使用 --reset 可重跑", start_offset, total)
         await svc.aclose()
@@ -155,7 +160,7 @@ async def _run(args: argparse.Namespace) -> None:
         chunk = entries[off : off + chunk_size]
         async with sem:
             try:
-                indexed = await svc.index(chunk)
+                indexed = await svc.index(chunk, source_lang=source_lang, target_lang=target_lang)
             except Exception as exc:
                 logger.error("chunk@%d 入库失败: %s", off, exc)
                 raise
@@ -173,6 +178,8 @@ async def _run(args: argparse.Namespace) -> None:
                 {
                     "completed_offset": min(start_offset, total),
                     "indexed": cumulative_indexed,
+                    "source_lang": source_lang,
+                    "target_lang": target_lang,
                     "total": total,
                     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 },
@@ -210,6 +217,8 @@ async def _run(args: argparse.Namespace) -> None:
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="将 corpus.xlsx 灌入 Qdrant")
+    p.add_argument("--source-lang", default="zh")
+    p.add_argument("--target-lang", default="en")
     p.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="语料文件路径")
     p.add_argument("--progress", type=Path, default=DEFAULT_PROGRESS, help="进度文件路径")
     p.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, help="单个并发任务覆盖条数")

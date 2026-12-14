@@ -23,6 +23,8 @@ class TerminologyService:
         self.term_dict: dict[str, str] = {}
         self.term_categories: dict[str, list[TermEntry]] = {}
         self._entries_by_fold: dict[str, TermEntry] = {}
+        # 同一 source 的**全部**候选（跨术语表的重复不再被丢弃）。
+        self._variants_by_fold: dict[str, list[TermEntry]] = {}
         self._pattern: re.Pattern[str] | None = None
         self._duplicate_count: int = 0
 
@@ -56,6 +58,17 @@ class TerminologyService:
             )
         )
 
+        # 同一 source 的多个译法全部保留：它们来自不同术语表，
+        # 语义上可能确实不同（"翻译可能不一样，用的位置不一样"）。
+        variants: dict[str, list[TermEntry]] = {}
+        for entry in candidates:
+            choices = variants.setdefault(entry.source.casefold(), [])
+            # Legacy unlabelled rows differing only in case are duplicate keys.
+            # Named tables can intentionally supply different spellings and senses.
+            if choices and not entry.table and entry.source != choices[0].source and not choices[0].table:
+                continue
+            choices.append(entry)
+
         normalized: list[TermEntry] = []
         seen: set[str] = set()
         for entry in candidates:
@@ -65,6 +78,7 @@ class TerminologyService:
                 continue
             seen.add(key)
             normalized.append(entry)
+        self._variants_by_fold = variants
 
         self.entries = normalized
         self.term_dict = {e.source: e.target for e in normalized}
@@ -118,8 +132,8 @@ class TerminologyService:
             if key in seen:
                 continue
             seen.add(key)
-            entry = self._entries_by_fold.get(key)
-            if entry is not None:
+            # 命中即返回该 source 的**所有**候选，让模型看到全部选择。
+            for entry in self._variants_by_fold.get(key) or []:
                 matches.append(entry)
         return matches
 

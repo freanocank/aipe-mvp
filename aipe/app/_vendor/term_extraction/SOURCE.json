@@ -1,0 +1,20 @@
+{
+  "origin": "https://github.com/freanocank/game-terms-extraction-langlobal",
+  "base_commit": "f094a8658fa860effe8e007d97dcddc3b21a2637",
+  "source_state": "commit",
+  "files": {
+    "json_util.py": "fedf6ba9aa78ce8bec365e825afba6664bddc3eb74a236f4f11cf450434ca0e4",
+    "responses.py": "1205ec99e67612c57e256b0332127c66f6ce6582089b3f20a0255d798fbdafa2",
+    "languages.py": "82e0162d136cfa500f3f226fa6cd64bddbb5f310d65576257db86f1f3e7cdc21",
+    "source_records.py": "94604bdf38d30fc30f5e0d2c44ac63478d4660da6927d07ab034263f1d2ef19b",
+    "voting.py": "8d5352e808abea6652da57a31792077afc4927f43f54f2c914f4565fa445f2af",
+    "candidate_selection.py": "0e169dab9d3f8658fd525a8aba9cada906b3c6e448c62193934145bbf380c1fa"
+  },
+  "modified_source_files": [
+    "responses.py",
+    "source_records.py",
+    "voting.py"
+  ],
+  "maintenance": "The hashes describe the upstream source before workbench adaptations. The standalone backend uses a generic game_zh profile. No private project profile is included.",
+  "integration_commit": "2241357e61657313d3da78cb982b05df625e46d5"
+}

@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -110,6 +111,31 @@ class WebSearchService:
             else:
                 logger.info("web search 未启用（WEB_SEARCH_ENABLED=false 或 BOCHA_API_KEY 为空）")
 
+    @staticmethod
+    def _log_attempt(
+        *,
+        attempt: int,
+        started: float,
+        upstream_status: int | None,
+        error_code: str | None = None,
+    ) -> None:
+        logger.log(
+            logging.WARNING if error_code else logging.INFO,
+            "provider_call_completed",
+            extra={
+                "event": "provider_call_completed",
+                "provider": "bocha",
+                "operation": "web_search",
+                "attempt": attempt,
+                "upstream_status": upstream_status,
+                "upstream_duration_ms": round(
+                    (time.perf_counter() - started) * 1000,
+                    3,
+                ),
+                "error_code": error_code,
+            },
+        )
+
     # ---------- 对外入口 ----------
 
     async def search(self, query: str, *, prefix: str | None = None) -> list[WebSearchResult]:
@@ -182,13 +208,26 @@ class WebSearchService:
         attempts = max(1, self.max_retries + 1)
         last_status: int | None = None
         for attempt in range(1, attempts + 1):
+            started = time.perf_counter()
             try:
                 async with self._semaphore:
                     resp = await self._client.post(self.endpoint, json=payload, headers=headers)
             except httpx.TimeoutException as exc:
+                self._log_attempt(
+                    attempt=attempt,
+                    started=started,
+                    upstream_status=None,
+                    error_code="web_search_timeout",
+                )
                 logger.warning("bocha 请求失败 code=web_search_timeout")
                 raise WebSearchTimeout("web search timed out") from exc
             except httpx.RequestError as exc:
+                self._log_attempt(
+                    attempt=attempt,
+                    started=started,
+                    upstream_status=None,
+                    error_code="web_search_upstream_error",
+                )
                 logger.warning("bocha 请求失败 code=web_search_upstream_error")
                 raise WebSearchUpstreamError("web search transport failed") from exc
 
@@ -197,14 +236,36 @@ class WebSearchService:
             if status == 200:
                 try:
                     body = resp.json()
-                except ValueError as exc:
+                    results = self._parse_response_strict(body)
+                except (ValueError, WebSearchInvalidResponse) as exc:
+                    self._log_attempt(
+                        attempt=attempt,
+                        started=started,
+                        upstream_status=200,
+                        error_code="web_search_invalid_response",
+                    )
                     logger.warning("bocha 响应失败 code=web_search_invalid_response")
                     raise WebSearchInvalidResponse("web search returned invalid JSON") from exc
-                results = self._parse_response_strict(body)
+                self._log_attempt(
+                    attempt=attempt,
+                    started=started,
+                    upstream_status=200,
+                )
                 if self.cache_enabled:
                     self._write_cache(key, results, query=cache_query)
                 logger.info("web_search cache miss key=%s n=%d", key, len(results))
                 return results
+
+            self._log_attempt(
+                attempt=attempt,
+                started=started,
+                upstream_status=status,
+                error_code=(
+                    "web_search_rate_limited"
+                    if status == 429
+                    else "web_search_upstream_error"
+                ),
+            )
 
             # 4xx（非 429）→ 进程内禁用，避免无效轮询
             if 400 <= status < 500 and status != 429:

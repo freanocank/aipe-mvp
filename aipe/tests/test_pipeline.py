@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
+from pathlib import Path
+from app.services.project_service import ProjectProfile
 
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
@@ -473,7 +474,7 @@ def test_translate_single_tm_exact_match_can_skip_ai_translation():
         }
     ]
     assert rag.exact_calls == []
-    assert rag.exact_batch_calls == [(["契丹来犯"], None, 1)]
+    assert rag.exact_batch_calls == [(["契丹来犯"], "default", 1)]
     assert llm.calls == []
     assert llm.classify_calls == []
 
@@ -531,7 +532,7 @@ def test_translate_group_partial_tm_match_preserves_full_context():
     assert "已锁定 TM 译文" in user_msg
     assert "TM target 1" in user_msg
     assert rag.exact_calls == []
-    assert rag.exact_batch_calls == [(["源1", "源2"], None, 1)]
+    assert rag.exact_batch_calls == [(["源1", "源2"], "default", 1)]
 
 
 def test_translate_dialog_partial_tm_match_preserves_full_context():
@@ -585,7 +586,7 @@ def test_translate_dialog_partial_tm_match_preserves_full_context():
     assert "TM previous" in user_msg
     assert "TM following" in user_msg
     assert rag.exact_calls == []
-    assert rag.exact_batch_calls == [(["前文", "需要上下文", "后文"], None, 1)]
+    assert rag.exact_batch_calls == [(["前文", "需要上下文", "后文"], "default", 1)]
 
 
 # ---------- 整组翻译路径 ----------
@@ -822,7 +823,8 @@ def test_translate_dialog_forwards_expanded_metadata_and_injects_selected_contex
             self.context = SpyContext()
             self.term_svc = TerminologyService()
             self.style_svc = StyleGuideService()
-            self.profile_value = SimpleNamespace(
+            self.profile_value = ProjectProfile(
+                name="demo/zh-en", profile_dir=Path("demo/zh-en"), target_langs=("en",),
                 game="Demo",
                 language_pair="ZH-EN",
                 source_lang="zh",
@@ -840,7 +842,7 @@ def test_translate_dialog_forwards_expanded_metadata_and_injects_selected_contex
         def prompt_notes(self, _project_id):
             return ""
 
-        def terminology(self, _project_id):
+        def terminology(self, _project_id, *, target_lang):
             return self.term_svc
 
         def style_guide(self, _project_id):
