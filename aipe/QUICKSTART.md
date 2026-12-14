@@ -1,81 +1,35 @@
-# Quick Start
+# 启动翻译服务
 
-## 前置要求
+准备好 Docker、Docker Compose 和项目允许使用的模型服务。以下命令从仓库根目录开始。已有 `.env` 时保留原配置。
 
-- Docker + Docker Compose
-
----
-
-## 1. 获取代码
-
-将压缩包解压到目标目录：
-
-```bash
-unzip AIPE.zip -d AIPE
-cd AIPE
+```sh
+cd aipe
+cp -n .env.example .env
 ```
 
----
+在 `.env` 里分别填写翻译模型的 `LLM_API_KEY`、`LLM_BASE_URL` 和向量模型的 `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`。核对模型名称、向量维度和项目允许使用的外部服务。不要提交密钥。
 
-## 2. 配置环境变量（如果缺少的话）
+## 确认 API 可以访问
 
-```bash
-cp .env.example .env
-```
-
-编辑 `.env`，填入以下必填项：
-
-```
-LLM_API_KEY=...
-LLM_BASE_URL=...
-EMBEDDING_API_KEY=...
-EMBEDDING_BASE_URL=...
-```
-
----
-
-## 3. 恢复 Qdrant 向量数据
-
-将快照文件（`yanyun_0512.snapshot`）放到项目根目录，然后：
-
-```bash
-# 启动 Qdrant
-docker compose up -d qdrant
-
-# 恢复快照（collection 名称以 .env 里的 QDRANT_COLLECTION 为准，默认 yanyun_corpus）
-curl -X POST "http://localhost:6333/collections/yanyun_corpus/snapshots/recover" \
-  -H "Content-Type: multipart/form-data" \
-  -F "snapshot=@yanyun_0512.snapshot"
-```
-
-等待返回 `{"result":true}` 即表示恢复成功。
-
-验证：
-```bash
-curl "http://localhost:6333/collections/yanyun_corpus" | python3 -m json.tool
-```
-
----
-
-## 4. 启动全部服务
-
-```bash
+```sh
 docker compose up -d
+docker compose ps
+curl -fsS http://localhost:8000/api/v1/health
 ```
 
-验证：
-```bash
-curl http://localhost:8000/health
+在响应中找到 `"status":"ok"` 后，打开[交互式文档](http://localhost:8000/docs)。如果服务刚启动还连不上，运行 `docker compose logs --tail=50 api` 查看启动日志。
+
+健康检查只验证 API 能否响应。第一次接入项目时，按[接口说明](API.md)准备语料、术语和风格指南，用一条获准使用的样例核对检索和翻译结果。
+
+## 从已有快照恢复译例（可选）
+
+仓库不附带客户快照。只有在你持有获授权的 Qdrant 快照、确认版本兼容且目标集合为空时，才需要下面这一步。已有数据先备份，避免覆盖。
+
+把快照放在当前 `aipe/` 目录，示例文件名为 `yanyun_0512.snapshot`。把两条命令中的 `yanyun_corpus` 换成 `.env` 里的 `QDRANT_COLLECTION`。这里使用 [Qdrant 的文件上传恢复接口](https://api.qdrant.tech/api-reference/snapshots/recover-from-uploaded-snapshot)。
+
+```sh
+curl -fsS -F 'snapshot=@yanyun_0512.snapshot' 'http://localhost:6333/collections/yanyun_corpus/snapshots/upload?priority=snapshot'
+curl -fsS http://localhost:6333/collections/yanyun_corpus
 ```
 
-返回 `{"status":"ok"}` 即启动成功，API 文档见 http://localhost:8000/docs
-
----
-
-## 迁移时额外需要复制的内容（如果没有找到的话）
-
-| 内容 | 说明 |
-|------|------|
-| `.env` | API Key 等敏感配置，不在 git 里 |
-| `data/` 目录 | 上传的语料文件、翻译进度记录 |
-| `yanyun_0512.snapshot` | Qdrant 向量数据快照 |
+检查集合状态和数据量，再试一次检索。迁移到另一台机器时，还要单独恢复 `data/` 下的文件和进度记录，并在新环境配置密钥。

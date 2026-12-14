@@ -6,7 +6,11 @@
 
 [English](README.md) | 中文
 
-面向多项目、多语言对的游戏本地化 AI 翻译服务。FastAPI + Qdrant 向量检索 + LLM，带术语库、风格指南、RAG 召回和 Web 搜索兜底；燕云十六声中译英是当前支持的应用场景之一。
+这套服务通过 FastAPI 接收游戏文本，先查项目术语，再从 Qdrant 检索相似译例，最后让模型按风格指南翻译。《燕云十六声》的中译英是其中一个应用场景。
+
+## 第一次启动
+
+按[快速入门](aipe/QUICKSTART.md)配置模型和向量服务，启动后检查 `/api/v1/health`。返回 `"status":"ok"` 说明 API 能响应。要验证项目译例是否生效，还需要导入语料并试译。请求格式见[接口示例](aipe/API.md)。
 
 ## 能力
 
@@ -35,18 +39,6 @@ aipe/
 └── docker-compose.yml
 scripts/              # 语料清洗 / Qdrant 入库 / 文件检查
 ```
-
-## 运行
-
-需 Docker + Docker Compose。
-
-```bash
-cp aipe/.env.example aipe/.env   # 填入 LLM / Embedding API key、Qdrant 地址
-cd aipe
-docker compose up -d
-```
-
-启动后访问 `http://localhost:8000/docs` 看交互式 API 文档；接口说明见 `aipe/API.md`，更多见 `aipe/QUICKSTART.md`。
 
 ## 数据与密钥
 

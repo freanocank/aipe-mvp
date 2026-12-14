@@ -6,27 +6,31 @@
 
 English | [中文](README_ZH.md)
 
-## Overview
+Translate game text through a FastAPI service. For each request, the service looks up project terminology, retrieves similar translations from Qdrant and applies the project’s style guide. The Chinese-to-English workflow for *Where Winds Meet* is one example.
 
- Multi-project, multilingual game-localization translation service built with FastAPI, Qdrant, terminology, style guides, and RAG retrieval. Where Winds Meet ZH-to-EN is one supported use case.
+## Start the API
 
-## Key Capabilities
+You need Docker with Compose and access to a language model and an embedding service. From the repository root, create the local configuration once.
 
-- Provides an API-based translation service.
-- Uses vector retrieval for translation memory and reference corpora.
-- Combines terminology, style guides, and web-search fallback.
+```sh
+cd aipe
+cp -n .env.example .env
+```
 
-## Usage
+Set `LLM_API_KEY`, `LLM_BASE_URL`, `EMBEDDING_API_KEY` and `EMBEDDING_BASE_URL` in `.env`. Compose starts Qdrant and points the API at it. Keep credentials and client files out of Git.
 
- Configure the service, vector store, and project resources as described below, then start FastAPI.
+```sh
+docker compose up -d
+curl -fsS http://localhost:8000/api/v1/health
+```
 
-## Notes
+Look for `"status":"ok"`, then open [the interactive API docs](http://localhost:8000/docs). The health check confirms that the API responds. It does not test the model or check whether the collection contains translations.
 
- Repository facts follow the service structure and configuration details below.
+## Prepare a project
 
-## Command and Configuration Reference
+Supply your own approved corpus, terminology and style guide. No client data or vector snapshots ship with the code. See the [setup and optional snapshot guide](aipe/QUICKSTART.md) and [API examples](aipe/API.md), both in Chinese. Check the configured model and search providers before sending project text.
 
-The following code blocks keep commands, paths, filenames, and configuration keys literal; explanatory comments are translated for the English README.
+## Repository layout
 
 ```
 aipe/
@@ -42,10 +46,4 @@ aipe/
 ├── Dockerfile
 └── docker-compose.yml
 scripts/              # corpus cleaning / Qdrant ingestion / file checks
-```
-
-```bash
-cp aipe/.env.example aipe/.env   # add LLM / embedding API key and Qdrant URL
-cd aipe
-docker compose up -d
 ```
