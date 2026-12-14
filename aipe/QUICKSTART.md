@@ -4,8 +4,11 @@
 
 ```sh
 cd aipe
+mkdir -p data
 cp -n .env.example .env
 ```
+
+第一次构建时，`data/` 应为空。Dockerfile 会把这个目录复制到镜像中，Compose 会在服务运行时挂载同一目录。构建完成后再放入项目文件。以后重新构建前，也要将机密文件移出构建目录。
 
 在 `.env` 里分别填写翻译模型的 `LLM_API_KEY`、`LLM_BASE_URL` 和向量模型的 `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`。核对模型名称、向量维度和项目允许使用的外部服务。不要提交密钥。
 
@@ -19,7 +22,7 @@ curl -fsS http://localhost:8000/api/v1/health
 
 在响应中找到 `"status":"ok"` 后，打开[交互式文档](http://localhost:8000/docs)。如果服务刚启动还连不上，运行 `docker compose logs --tail=50 api` 查看启动日志。
 
-健康检查只验证 API 能否响应。第一次接入项目时，按[接口说明](API.md)准备语料、术语和风格指南，用一条获准使用的样例核对检索和翻译结果。
+健康检查只验证 API 能否响应。第一次接入项目时，先[创建项目配置](docs/OPERATIONS.md#add-a-project-profile)，再按[接口说明](API.md)准备语料、术语和风格指南，用一条获准使用的样例核对检索和翻译结果。
 
 ## 从已有快照恢复译例（可选）
 

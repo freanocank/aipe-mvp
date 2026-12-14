@@ -1,6 +1,6 @@
 # AIPE Operations
 
-This file keeps repeatable local operations out of chat history.
+Run these commands from `aipe/`. [Start the services](../QUICKSTART.md) first. For a new project, [create a profile](#add-a-project-profile) and prepare its files before running the checks below.
 
 ## Verify The Stack
 

@@ -10,7 +10,7 @@
 
 ## 第一次启动
 
-按[快速入门](aipe/QUICKSTART.md)配置模型和向量服务，启动后检查 `/api/v1/health`。返回 `"status":"ok"` 说明 API 能响应。要验证项目译例是否生效，还需要导入语料并试译。请求格式见[接口示例](aipe/API.md)。
+先在 `aipe/` 下创建空目录 `data/`，再按[快速入门](aipe/QUICKSTART.md)配置模型和向量服务，启动后检查 `/api/v1/health`。返回 `"status":"ok"` 说明 API 能响应。要验证项目译例是否生效，还需要[创建项目配置](aipe/docs/OPERATIONS.md#add-a-project-profile)、导入语料并试译。请求格式见[接口示例](aipe/API.md)。
 
 ## 能力
 

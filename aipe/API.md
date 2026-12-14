@@ -1,10 +1,6 @@
-# 燕云十六声 AI 翻译服务 — API 文档
+# AIPE 翻译服务 API
 
-**版本**: 1.0.0  
-**服务名称**: `yanyun-ai-translate`  
-**交互式文档**: 启动后访问 `http://localhost:8000/docs`
-
----
+本文以《燕云十六声》中译英项目为例，接口版本为 `1.1.0`。按[快速入门](QUICKSTART.md)启动服务后，可在[交互式文档](http://localhost:8000/docs)中查看请求和响应。
 
 ## 目录
 
@@ -38,7 +34,7 @@
 
 ## 概述
 
-本服务是基于 FastAPI 构建的中→英游戏本地化翻译服务，专为《燕云十六声》设计。翻译流水线集成了：
+服务按[项目配置](docs/OPERATIONS.md#add-a-project-profile)加载术语、风格指南和语料集合。以下功能会影响译文。
 
 - **术语表（Terminology）**：确保角色名、地名、技能等专有名词译名一致
 - **RAG（检索增强生成）**：从历史双语语料中检索相似句子作为 LLM 参考
@@ -612,7 +608,7 @@ curl -X POST http://localhost:8000/api/v1/rag/search \
 |------|------|------|------|
 | `file` | `file` | 是 | 风格指南文件，支持 `.txt` / `.md` / `.markdown`，最大 **1 MB**，需 UTF-8 编码 |
 
-**响应** `200 OK` → [StyleGuideUploadResponse](#styleguideuoloadresponse)
+**响应** `200 OK` → [StyleGuideUploadResponse](#styleguideuploadresponse)
 
 **错误**：
 - `400` — 文件格式不支持、文件超过 1 MB、非 UTF-8 编码、内容为空
@@ -645,7 +641,7 @@ curl -X POST http://localhost:8000/api/v1/style-guide/upload \
 |------|------|------|------|
 | `full` | `boolean` | `false` | `true` 时在响应中附带完整规则正文；`false` 时只返回前 500 字预览 |
 
-**响应** `200 OK` → [StyleGuideInfoResponse](#styleguideinforesposne)
+**响应** `200 OK` → [StyleGuideInfoResponse](#styleguideinforesponse)
 
 **示例**：
 

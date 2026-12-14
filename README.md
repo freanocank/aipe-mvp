@@ -14,8 +14,11 @@ You need Docker with Compose and access to a language model and an embedding ser
 
 ```sh
 cd aipe
+mkdir -p data
 cp -n .env.example .env
 ```
+
+Start with an empty `data/` directory. The Dockerfile copies its contents into the image at build time. Compose mounts the same directory at runtime, so you can add project files after the build. Keep confidential files out of subsequent builds too.
 
 Set `LLM_API_KEY`, `LLM_BASE_URL`, `EMBEDDING_API_KEY` and `EMBEDDING_BASE_URL` in `.env`. Compose starts Qdrant and points the API at it. Keep credentials and client files out of Git.
 
@@ -28,7 +31,7 @@ Look for `"status":"ok"`, then open [the interactive API docs](http://localhost:
 
 ## Prepare a project
 
-Supply your own approved corpus, terminology and style guide. No client data or vector snapshots ship with the code. See the [setup and optional snapshot guide](aipe/QUICKSTART.md) and [API examples](aipe/API.md), both in Chinese. Check the configured model and search providers before sending project text.
+[Create a project profile and verify the stack](aipe/docs/OPERATIONS.md). Supply your own approved corpus, terminology and style guide. No client data or vector snapshots ship with the code. See the [setup and optional snapshot guide](aipe/QUICKSTART.md) and [API examples](aipe/API.md), both in Chinese. Check the configured model and search providers before sending project text.
 
 ## Repository layout
 
