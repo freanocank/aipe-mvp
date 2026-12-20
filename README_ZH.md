@@ -2,8 +2,9 @@
 
 本仓库统一维护 AIPE 翻译引擎。集成工具通过版本号和 SHA-256 锁定本仓库构建的安装包，无需另行下载源码。参见[内部发布流程](aipe/docs/ENGINE_RELEASE.md)。
 
-> 本地内部开发版，包含集成工具的受限代码。请先阅读[使用范围](INTEGRATION-NOTICE.md)和[升级说明](aipe/docs/AIPE_1_2.md)。
+> 本地内部开发版。根目录许可适用于 AIPE 原有代码，集成工具的受限改动另有使用范围。请先阅读[使用范围](INTEGRATION-NOTICE.md)和[升级说明](aipe/docs/AIPE_1_2.md)。
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-framework-009688.svg)](https://fastapi.tiangolo.com/)
 
@@ -48,12 +49,15 @@ scripts/              # 语料清洗 / Qdrant 入库 / 文件检查
 需 Docker + Docker Compose。
 
 ```bash
-test -f aipe/.env || cp aipe/.env.example aipe/.env   # 填入 LLM / Embedding API key、Qdrant 地址
 cd aipe
+mkdir -p data
+test -f .env || cp .env.example .env   # 启动前填写获准使用的模型服务地址和密钥
 docker compose up -d --build
+docker compose ps
+curl -fsS http://localhost:8000/api/v1/health
 ```
 
-按[快速入门](aipe/QUICKSTART.md)检查 `/api/v1/health`，再打开[交互式文档](http://localhost:8000/docs)。如果设置了 `AIPE_PORT`，请替换端口。项目数据和术语请按[项目配置与验证](aipe/docs/OPERATIONS.md)单独核对。请求格式见[接口说明](aipe/API.md)。
+按[快速入门](aipe/QUICKSTART.md)检查 `/api/v1/health`，再打开[交互式文档](http://localhost:8000/docs)。如果设置了 `AIPE_PORT`，请替换端口。健康检查只说明 API 可以响应。请先[创建项目配置](aipe/docs/OPERATIONS.md#add-a-project-profile)，导入获授权的语料、术语和风格指南，再试译并检查检索效果。请求格式见[接口说明](aipe/API.md)。
 
 ## 数据与密钥
 

@@ -6,6 +6,8 @@
 
 ---
 
+请先按[快速入门](QUICKSTART.md)启动服务。以下示例使用《燕云十六声》中译英项目，实际使用的术语、风格指南和语料集合由[项目配置](docs/OPERATIONS.md#add-a-project-profile)决定。
+
 ## 目录
 
 - [概述](#概述)
