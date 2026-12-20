@@ -21,15 +21,13 @@ Multi-project, multilingual game-localization translation service built with Fas
 
 ## Usage
 
- Configure the service, vector store, and project resources as described below, then start FastAPI.
+Follow the [quickstart](aipe/QUICKSTART.md) and check `/api/v1/health` on the configured port. A healthy response confirms that the API is reachable. [Verify the project profile and its data](aipe/docs/OPERATIONS.md) before translating. See the [API examples](aipe/API.md).
 
 ## Backend services
 
 Shared corpora, asynchronous ingestion, knowledge documents, terminology extraction, streaming chat and runtime configuration are exposed through FastAPI. See `/docs` for the live schema.
 
 ## Command and Configuration Reference
-
-The following code blocks keep commands, paths, filenames, and configuration keys literal; explanatory comments are translated for the English README.
 
 ```
 aipe/

@@ -1,4 +1,4 @@
-# Quick Start
+# 启动翻译服务
 
 ## 前置要求
 
@@ -12,6 +12,7 @@
 
 ```bash
 cd aipe
+mkdir -p data
 ```
 
 ## 2. 配置环境变量（如果缺少的话）
@@ -37,9 +38,10 @@ EMBEDDING_BASE_URL=...
 docker compose up -d --build
 ```
 
-验证：
+在 `.env` 中自定义了 `AIPE_PORT` 时，请将下方的 8000 换成对应端口。
+
 ```bash
 curl http://localhost:8000/api/v1/health
 ```
 
-返回结果含 `"status": "ok"` 即启动成功，API 文档见 http://localhost:8000/docs
+返回 `"status":"ok"` 说明服务可以响应。打开[交互式文档](http://localhost:8000/docs)，按[项目配置与验证](docs/OPERATIONS.md)核对语料、术语和风格指南，再用一条允许发送给模型的文本试译。

@@ -2,7 +2,7 @@
 
 **接口版本** 1.2.0，详见[引擎发布说明](docs/ENGINE_RELEASE.md)
 **服务名称**: `yanyun-ai-translate`  
-**交互式文档**: 启动后访问 `http://localhost:8000/docs`
+**交互式文档**: 启动后访问 [交互式文档](http://localhost:8000/docs)（默认端口）
 
 ---
 
@@ -594,7 +594,7 @@ curl -X POST http://localhost:8000/api/v1/rag/search \
 |------|------|------|------|
 | `file` | `file` | 是 | 风格指南文件，支持 `.txt` / `.md` / `.markdown` 和 `.docx`，最大 **100 MB**，需 UTF-8 编码 |
 
-**响应** `200 OK` → [StyleGuideUploadResponse](#styleguideuoloadresponse)
+**响应** `200 OK` → [StyleGuideUploadResponse](#styleguideuploadresponse)
 
 **错误**：
 - `400` — 文件格式不支持、文件超过 100 MB、非 UTF-8 编码、内容为空
@@ -627,7 +627,7 @@ curl -X POST http://localhost:8000/api/v1/style-guide/upload \
 |------|------|------|------|
 | `full` | `boolean` | `false` | `true` 时在响应中附带完整规则正文；`false` 时只返回前 500 字预览 |
 
-**响应** `200 OK` → [StyleGuideInfoResponse](#styleguideinforesposne)
+**响应** `200 OK` → [StyleGuideInfoResponse](#styleguideinforesponse)
 
 **示例**：
 

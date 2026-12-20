@@ -53,7 +53,7 @@ cd aipe
 docker compose up -d --build
 ```
 
-启动后访问 `http://localhost:8000/docs` 看交互式 API 文档；接口说明见 `aipe/API.md`，更多见 `aipe/QUICKSTART.md`。
+按[快速入门](aipe/QUICKSTART.md)检查 `/api/v1/health`，再打开[交互式文档](http://localhost:8000/docs)。如果设置了 `AIPE_PORT`，请替换端口。项目数据和术语请按[项目配置与验证](aipe/docs/OPERATIONS.md)单独核对。请求格式见[接口说明](aipe/API.md)。
 
 ## 数据与密钥
 
