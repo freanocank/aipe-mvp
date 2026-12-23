@@ -17,7 +17,7 @@ from typing import Any
 from app.config import get_settings
 from app.errors import StyleGuideError, TerminologyError
 from app.services.language_prompts import normalize_language_preferences
-from app.services.languages import normalize_language_code, normalize_target_languages
+from app.services.languages import LanguageContractError, normalize_language_code, normalize_target_languages
 from app.services.style_guide_service import StyleGuideService
 from app.services.terminology_service import TerminologyService
 from app.utils.file_parser import parse_style_guide_bytes, parse_terminology_file
@@ -860,7 +860,7 @@ class ProjectResourceManager:
     def __init__(self, registry: ProjectRegistry):
         self.registry = registry
         self._terminology: dict[tuple[str, str], TerminologyService] = {}
-        self._style_guides: dict[Path, StyleGuideService] = {}
+        self._style_guides: dict[tuple[Path, str], StyleGuideService] = {}
         self._project_contexts: dict[Path, Any] = {}
 
     def profile(self, project_id: str | None = None) -> ProjectProfile:
@@ -1074,39 +1074,81 @@ class ProjectResourceManager:
         self.replace_multilingual_terminology(project_id, merged)
         return self.terminology(project_id, target_lang=active_target)
 
-    def style_guide(self, project_id: str | None = None) -> StyleGuideService:
+    @staticmethod
+    def style_target(profile: ProjectProfile, target_lang: str | None) -> str:
+        try:
+            target = normalize_language_code(
+                profile.target_lang if target_lang is None else target_lang, field_name="target_lang"
+            )
+        except ValueError as exc:
+            raise LanguageContractError("language_pair_invalid", str(exc)) from exc
+        if target not in profile.target_langs:
+            raise LanguageContractError("language_target_not_configured", "目标语言不在当前项目中")
+        return target
+
+    @staticmethod
+    def _legacy_style_target(profile: ProjectProfile, text: str) -> str | None:
+        # Older uploads lost the original filename. Only trust explicit headings
+        # (e.g. "FR注意点" / "FR"), never incidental codes in the rules.
+        headings = [line.strip(" #*\t:：").casefold() for line in text[:512].splitlines()[:3]]
+        matches = {
+            lang for lang in profile.target_langs
+            if any(re.fullmatch(rf"{lang}(?:[ _-]*(?:注意点|注意事项|风格指南|sg|style guide))?", line)
+                   for line in headings)
+        }
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def style_guide(
+        self, project_id: str | None = None, *, target_lang: str | None = None
+    ) -> StyleGuideService:
         profile = self.profile(project_id)
-        cached = self._style_guides.get(profile.profile_dir)
+        target = self.style_target(profile, target_lang)
+        key = (profile.profile_dir, target)
+        cached = self._style_guides.get(key)
         if cached is not None:
             return cached
 
         svc = StyleGuideService()
-        if profile.style_guide_path is not None:
-            try:
-                raw = profile.style_guide_path.read_bytes()
-                text = parse_style_guide_bytes(raw, profile.style_guide_path.name)
-                svc.load(text, filename=profile.style_guide_path.name)
-            except (OSError, StyleGuideError) as exc:
-                raise ProjectProfileError(
-                    f"风格指南加载失败: {profile.style_guide_path}: {exc}"
-                ) from exc
-        self._style_guides[profile.profile_dir] = svc
+        path = profile.profile_dir / f"style_guide.{target}.json"
+        try:
+            if path.is_file():
+                document = json.loads(path.read_text(encoding="utf-8"))
+                svc.load(document["rules"], filename=document["filename"])
+            elif profile.style_guide_path is not None:
+                path = profile.style_guide_path
+                text = parse_style_guide_bytes(path.read_bytes(), path.name)
+                legacy_target = self._legacy_style_target(profile, text) if len(profile.target_langs) > 1 else target
+                if legacy_target in (None, target):
+                    svc.load(text, filename=path.name)
+                    svc.legacy_shared = legacy_target is None
+        except (OSError, ValueError, KeyError, TypeError, StyleGuideError) as exc:
+            raise ProjectProfileError(f"风格指南加载失败: {path}: {exc}") from exc
+        self._style_guides[key] = svc
         return svc
 
     def replace_style_guide(
-        self, project_id: str | None, content: str, filename: str | None = None
+        self, project_id: str | None, content: str, filename: str | None = None,
+        *, target_lang: str | None = None,
     ) -> StyleGuideService:
         profile = self.profile(project_id)
+        target = self.style_target(profile, target_lang)
         svc = StyleGuideService()
         svc.load(content, filename=filename)
-        path = profile.style_guide_path or profile.profile_dir / "style_guide.md"
-        if path.suffix.lower() == ".docx":
-            path = profile.profile_dir / "style_guide.md"
-        _atomic_write_text(path, svc.get_rules())
-        if profile.style_guide_path != path:
-            _set_profile_asset(profile.profile_dir, "style_guide", path)
-            self.registry.refresh(project_id or profile.name)
-        self._style_guides[profile.profile_dir] = svc
+        localized = profile.profile_dir / f"style_guide.{target}.json"
+        if len(profile.target_langs) > 1 or localized.is_file():
+            # Keep source name and parsed rules together. Never overwrite the
+            # legacy asset, which other targets may still be using.
+            document = {"filename": filename or f"style_guide.{target}.md", "rules": svc.get_rules()}
+            _atomic_write_text(localized, json.dumps(document, ensure_ascii=False))
+        else:
+            path = profile.style_guide_path or profile.profile_dir / "style_guide.md"
+            if path.suffix.lower() == ".docx":
+                path = profile.profile_dir / "style_guide.md"
+            _atomic_write_text(path, svc.get_rules())
+            if profile.style_guide_path != path:
+                _set_profile_asset(profile.profile_dir, "style_guide", path)
+                self.registry.refresh(project_id or profile.name)
+        self._style_guides[(profile.profile_dir, target)] = svc
         return svc
 
     def prompt_notes(self, project_id: str | None = None) -> str:
@@ -1130,7 +1172,8 @@ class ProjectResourceManager:
     def evict(self, profile: ProjectProfile) -> None:
         self._evict_terminology(profile)
         self._project_contexts.pop(profile.profile_dir, None)
-        self._style_guides.pop(profile.profile_dir, None)
+        for key in [key for key in self._style_guides if key[0] == profile.profile_dir]:
+            self._style_guides.pop(key, None)
 
     def _evict_terminology(self, profile: ProjectProfile) -> None:
         prefix = profile.profile_dir.as_posix()

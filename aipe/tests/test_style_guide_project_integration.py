@@ -29,3 +29,34 @@ def test_project_style_guide_persists_and_is_injected_into_prompt(tmp_path):
     reloaded = ProjectResourceManager(ProjectRegistry(projects_dir)).style_guide(project_id)
     assert reloaded.get_rules() == rules
     assert rules in reloaded.build_system_prompt_for_type("BASE", ContentType.UNKNOWN)
+
+
+def test_multilingual_legacy_guides_and_translation_context(tmp_path):
+    from app.services.translation_pipeline import TranslationPipeline
+    from app.services.style_guide_service import StyleGuideService
+    from app.services.terminology_service import TerminologyService
+
+    registry = ProjectRegistry(tmp_path)
+    project, profile = registry.create(
+        name="Game", source_lang="en", target_lang="de", target_langs=["de", "fr"],
+        qdrant_collection="guide_test",
+    )
+    path = profile.profile_dir / "profile.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "style_guide": "style_guide.md"}))
+    legacy = profile.profile_dir / "style_guide.md"
+    legacy.write_text("FR注意点\nFR\nFrench only")
+    resources = ProjectResourceManager(ProjectRegistry(tmp_path))
+    pipeline = TranslationPipeline(TerminologyService(), None, StyleGuideService(), None, project_resources=resources)
+
+    def rules(target):
+        return pipeline._resolve_project(project, None, source_lang="en", target_lang=target).style_guide_svc.get_rules()
+
+    assert not rules("de")
+    assert rules("fr") == legacy.read_text()
+    resources.replace_style_guide(project, "German only", target_lang="de")
+    assert rules("de") == "German only"
+    assert rules("fr") == legacy.read_text()
+    legacy.write_text("Shared project voice")
+    reloaded = ProjectResourceManager(ProjectRegistry(tmp_path))
+    assert reloaded.style_guide(project, target_lang="fr").legacy_shared
+    assert reloaded.style_guide(project, target_lang="de").get_rules() == "German only"

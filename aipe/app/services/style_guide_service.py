@@ -122,6 +122,7 @@ class StyleGuideService:
     """全局单例，启动时按需 ``load`` 整份风格指南。"""
 
     def __init__(self) -> None:
+        self.legacy_shared = False
         self._rules: str = ""
         self._filename: str | None = None
         self._loaded_at: datetime | None = None

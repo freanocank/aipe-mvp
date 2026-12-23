@@ -2,7 +2,7 @@
 
 AIPE 仓库的 `aipe/app/` 是翻译引擎的唯一源码。翻译流水线、模型调用、提示词、检索、上下文、术语提取和推理接口统一在这里修改。独立服务直接运行同一份源码。工作台消费由它构建的 Python wheel，保留自己的部署配置、项目规则、业务 API、前端与 LQE。
 
-本次引擎版本为 **1.3.0**，HTTP 契约为 **1.2.0**。`GET /api/v1/health` 的 `engine_version` 标识安装包，`version` 标识接口。工作台严格校验 `GET /api/v1/capabilities` 的 `api_version`。普通修复只递增引擎版本。改变接口契约前先准备消费端的兼容测试。
+本次引擎版本为 **1.4.0**，HTTP 契约为 **1.2.0**。`GET /api/v1/health` 的 `engine_version` 标识安装包，`version` 标识接口。工作台严格校验 `GET /api/v1/capabilities` 的 `api_version`。普通修复只递增引擎版本。改变接口契约前先准备消费端的兼容测试。
 
 ## 生成内部版本包
 

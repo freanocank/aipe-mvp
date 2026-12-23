@@ -845,7 +845,7 @@ def test_translate_dialog_forwards_expanded_metadata_and_injects_selected_contex
         def terminology(self, _project_id, *, target_lang):
             return self.term_svc
 
-        def style_guide(self, _project_id):
+        def style_guide(self, _project_id, *, target_lang):
             return self.style_svc
 
         def project_context(self, _project_id):

@@ -897,7 +897,7 @@ class TranslationPipeline(TranslationWebSupport):
                     project_id,
                     target_lang=resolved_target,
                 ),
-                style_guide_svc=self.project_resources.style_guide(project_id),
+                style_guide_svc=self.project_resources.style_guide(project_id, target_lang=resolved_target),
                 # 项目勾选的库优先：rag_library_ids=None（从没设置过）才回落到项目
                 # 自己的 qdrant_collection（历史项目行为），[]（显式一个都不勾）就是
                 # 不查、不回落——这两者语义不同，交给 resolve_collections 区分。

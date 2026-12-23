@@ -586,6 +586,8 @@ curl -X POST http://localhost:8000/api/v1/rag/search \
 
 服务启动时会自动从 `data/style_guide/` 目录加载风格指南。
 
+项目指南使用查询参数 `project_id` 和 `target_lang` 指定目标语种，适用于上传、预览和 `GET/PUT /style-guide/content` 正文编辑。未传目标语种时使用项目默认语种。多语种项目按语言分别保存，文件名和解析后的正文放在项目目录的 `style_guide.<lang>.json`。找不到专用指南时，旧版文件按开头的语种标记匹配，无唯一标记的旧文件保持共用（`legacy_shared=true`）。不带项目参数的全局指南不受影响。
+
 ### POST /style-guide/upload — 上传风格指南
 
 上传风格指南文本文件，替换当前内存中已加载的内容。

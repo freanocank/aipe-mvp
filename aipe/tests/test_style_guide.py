@@ -259,3 +259,35 @@ def test_project_id_gets_and_uploads_project_style_guide(tmp_path, monkeypatch):
     resp = client.get("/api/v1/style-guide")
     assert resp.status_code == 200
     assert resp.json()["loaded"] is False
+
+
+def test_multilingual_guides_survive_reload_and_isolate_edits(tmp_path, monkeypatch):
+    from app.services.project_service import ProjectRegistry
+
+    project, _ = ProjectRegistry(tmp_path).create(
+        name="Style test", source_lang="en", target_lang="de", target_langs=["de", "fr"],
+        qdrant_collection="styles",
+    )
+    monkeypatch.setenv("PROJECTS_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    client = TestClient(app)
+    url = "/api/v1/style-guide"
+    de = {"project_id": project, "target_lang": "de"}
+    fr = {**de, "target_lang": "fr"}
+    for lang, name, rules in [(fr, "FR SG.md", "French only"), (de, "DE SG.txt", "German only")]:
+        response = client.post(url + "/upload", params=lang, files={"file": (name, rules.encode())})
+        assert response.status_code == 200, response.text
+        if lang == fr:
+            assert not client.get(url, params=de).json()["loaded"]
+    reset_project_services()
+    opened = client.get(url + "/content", params=fr).json()
+    assert opened["filename"] == "FR SG.md" and opened["content"] == "French only"
+    edit = {"content": "French updated", "version": opened["version"]}
+    assert client.put(url + "/content", params=fr, json=edit).status_code == 200
+    assert client.put(url + "/content", params=fr, json=edit).status_code == 409
+    assert client.get(url, params={**fr, "full": True}).json()["rules"] == "French updated"
+    assert client.get(url + "/content", params=de).json()["content"] == "German only"
+    for target in ("ja", "../de"):
+        invalid = {**de, "target_lang": target}
+        assert client.get(url, params=invalid).status_code == 400
+        assert client.post(url + "/upload", params=invalid, files={"file": ("x.md", b"wrong")}).status_code == 400

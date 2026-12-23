@@ -29,7 +29,8 @@ class FakeResources:
     def prompt_notes(self, _project_id):
         return self._notes
 
-    def style_guide(self, _project_id):
+    def style_guide(self, _project_id, *, target_lang):
+        self.style_target = target_lang
         return SimpleNamespace(get_rules=lambda: self._style)
 
 
@@ -96,8 +97,8 @@ def test_chat_prompt_is_owned_by_aipe_and_includes_multilingual_project_rules():
     )
     profile = SimpleNamespace(
         source_lang="zh",
-        target_lang="ja",
-        target_langs=["ja", "en"],
+        target_lang="en",
+        target_langs=["en", "ja"],
         language_preferences={"ja": {"register": "formal", "politeness": "desu_masu"}},
     )
     service = ChatService(
@@ -124,6 +125,7 @@ def test_chat_prompt_is_owned_by_aipe_and_includes_multilingual_project_rules():
     assert "politeness: desu_masu" in system_prompt
     assert "Keep named characters stable." in system_prompt
     assert "Use concise UI." in system_prompt
+    assert service.project_resources.style_target == "ja"
     assert system_prompt.index("任务模式：审校") < system_prompt.index(
         "JA target-language rules"
     )

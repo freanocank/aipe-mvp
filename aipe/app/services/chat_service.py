@@ -153,7 +153,7 @@ class ChatService:
         project_sections: list[str] = []
         if request.project_id:
             profile = self.project_resources.profile(request.project_id)
-            resolve_project_language_pair(
+            _, resolved_target = resolve_project_language_pair(
                 project_source_lang=profile.source_lang,
                 project_target_lang=profile.target_lang,
                 project_target_langs=profile.target_langs,
@@ -164,7 +164,9 @@ class ChatService:
             prompt_notes = self.project_resources.prompt_notes(request.project_id)
             if prompt_notes:
                 project_sections.append(f"## Project prompt notes\n{prompt_notes[:12_000]}")
-            style_rules = self.project_resources.style_guide(request.project_id).get_rules()
+            style_rules = self.project_resources.style_guide(
+                request.project_id, target_lang=resolved_target
+            ).get_rules()
             if style_rules:
                 project_sections.append(f"## Project style guide\n{style_rules[:12_000]}")
 

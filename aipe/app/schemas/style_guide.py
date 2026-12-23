@@ -9,6 +9,7 @@ class StyleGuideUploadResponse(BaseModel):
 
 
 class StyleGuideInfoResponse(BaseModel):
+    legacy_shared: bool = False
     loaded: bool = Field(..., description="是否已加载")
     filename: str | None = Field(None, description="当前已加载的文件名")
     char_count: int = Field(0, description="规则字符数")
