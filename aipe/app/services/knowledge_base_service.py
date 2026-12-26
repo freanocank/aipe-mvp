@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import shutil
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,8 +15,10 @@ from threading import Lock
 from typing import Literal
 
 from app.config import get_settings
+from app.schemas.knowledge_base import KnowledgeFileSummary
 from app.schemas.rag import CorpusEntry
 from app.utils.knowledge_parser import KnowledgeChunk
+from app.utils.text_utils import read_strict_json
 
 KnowledgeBaseType = Literal["game", "l10n"]
 KnowledgeScope = Literal["game_kb", "l10n_kb"]
@@ -106,6 +111,18 @@ class KnowledgeBaseRegistry:
         # All KB writes share this lock, including upload, alias/disable and delete.
         self.operation_lock = asyncio.Lock()
 
+    @contextmanager
+    def try_claim(self) -> Iterator[bool]:
+        """Across processes, use a stable inode independent of registry replacement."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(self.path.suffix + ".lock").open("ab") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
     def get(self, kb_type: KnowledgeBaseType) -> KnowledgeBase:
         files = tuple(item for item in self._read() if item.kb_type == kb_type)
         return KnowledgeBase(
@@ -166,8 +183,24 @@ class KnowledgeBaseRegistry:
         path = self.source_path(record)
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(".tmp")
-        temp.write_bytes(raw)
-        temp.replace(path)
+        try:
+            temp.write_bytes(raw)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    @contextmanager
+    def staged_source(self, record: KnowledgeFile, raw: bytes) -> Iterator[None]:
+        """Only discard this operation's new immutable copy on rollback."""
+        path = self.source_path(record)
+        existed = path.exists()
+        self.save_source(record, raw)
+        try:
+            yield
+        except BaseException:
+            if not existed:
+                path.unlink(missing_ok=True)
+            raise
 
     def replace_content_record(self, record: KnowledgeFile) -> None:
         with self._lock:
@@ -236,12 +269,15 @@ class KnowledgeBaseRegistry:
         if not self.path.exists():
             return []
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if raw.get("version") != 1 or not isinstance(raw.get("files"), list):
+            raw = read_strict_json(self.path.read_bytes())
+            if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("files"), list):
                 raise ValueError("unsupported registry schema")
-            items = [KnowledgeFile(**item) for item in raw["files"]]
-        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise KnowledgeBaseError(f"知识库注册表读取失败: {exc}") from exc
+            items = []
+            for item in raw["files"]:
+                KnowledgeFileSummary.model_validate(item, strict=True)
+                items.append(KnowledgeFile(**item))
+        except (OSError, TypeError, ValueError) as exc:
+            raise KnowledgeBaseError("知识库注册表读取失败，请检查文件格式") from exc
         if len({item.id for item in items}) != len(items):
             raise KnowledgeBaseError("知识库注册表存在重复文件 ID")
         return sorted(items, key=lambda item: (item.kb_type, item.uploaded_at, item.id))

@@ -13,7 +13,6 @@ from zipfile import ZipFile
 
 from openpyxl import load_workbook
 
-
 EXPECTED_SOURCE_SHA256 = (
     "f6dd829b6dc2a3b736004d9a4cbf68cd0b4326f7ef3fdef54766a635b47e6489"
 )
@@ -44,7 +43,7 @@ def sha256(path: Path) -> str:
 def read_json(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
-        raise ValueError(f"JSON top level must be an object: {path}")
+        raise TypeError(f"JSON top level must be an object: {path}")
     return value
 
 

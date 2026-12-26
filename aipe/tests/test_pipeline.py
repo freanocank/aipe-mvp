@@ -9,6 +9,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
 from app.schemas.web_search import WebSearchResult
@@ -1357,3 +1359,142 @@ def test_partial_library_failure_keeps_examples_without_external_search(monkeypa
     assert "部分参考资料读取失败" in result.translation_reason
     assert result.web_search_triggered is False
     assert not web.calls
+
+
+def test_source_cell_continuations_do_not_create_extra_prompt_rows():
+    source = "第一段\n2. 第二段"
+    for dialog in (False, True):
+        pipe, _, _, llm = _make_pipeline(llm_response_fn=lambda _: '1. {"translation":"A\\n2. B"}\n2. C')
+        if dialog:
+            rows = asyncio.run(pipe.translate_dialog([source, "丙"], ["甲", "乙"], enable_rag=False))
+        else:
+            rows = asyncio.run(pipe.translate_group([source, "丙"], enable_rag=False))
+        assert rows[0].translation == "A\n2. B"
+        prompt = llm.calls[0][-1]["content"]
+        assert "第一段\\n2. 第二段" in prompt
+        assert "\n2. 第二段" not in prompt
+
+
+def test_tm_never_reuses_a_different_source_from_the_result_map():
+    wrong = RAGSearchResult(source="再见", target="Goodbye", score=1.0)
+    rag = FakeRAG(exact_results_by_query={"你好": [wrong]})
+    llm = FakeLLM(lambda _: "Hello")
+    pipe = TranslationPipeline(TerminologyService(), rag, StyleGuideService(), llm)
+    result = asyncio.run(pipe.translate_single("你好", use_tm_exact_match=True))
+    assert result.translation == "Hello"
+    assert not result.tm_exact_match_used
+
+
+def test_tm_uses_first_valid_candidate_for_each_rows_protected_tokens():
+    source = "获得 X"
+    rag = FakeRAG(exact_results_by_query={source: [
+        RAGSearchResult(source=source, target="Received", score=1.0),
+        RAGSearchResult(source=source, target="Received X", context="任务奖励", score=1.0),
+    ]})
+    llm = FakeLLM(lambda _: "1. fallback\n2. fallback X")
+    pipe = TranslationPipeline(TerminologyService(), rag, StyleGuideService(), llm)
+    results = asyncio.run(pipe.translate_group(
+        [source, source], protected_tokens=[[], ["X"]], use_tm_exact_match=True
+    ))
+    assert all(row.tm_exact_match_used for row in results)
+    assert [row.translation for row in results] == ["Received", "Received X"]
+    assert results[1].rag_references[0]["context"] == "任务奖励"
+    assert not llm.calls
+
+
+def test_tm_uses_valid_entry_in_next_library_before_ai_fallback(monkeypatch):
+    from dataclasses import replace
+
+    pipe, _, rag, llm = _make_pipeline()
+    project = replace(pipe._resolve_project(None, None, source_lang="zh", target_lang="en"), rag_collections=("bad", "valid"))
+    monkeypatch.setattr(pipe, "_resolve_project", lambda *args, **kwargs: project)
+
+    async def lookup(sources, *, collection, **kwargs):
+        value = "Hello" if collection == "bad" else "Hello {name}"
+        return {s: [RAGSearchResult(source=s, target=value, score=1.0)] for s in sources}
+
+    monkeypatch.setattr(rag, "find_exact_source_matches_many", lookup)
+    result = asyncio.run(pipe.translate_single("你好 {name}", use_tm_exact_match=True))
+    assert result.tm_exact_match_used
+    assert result.translation == "Hello {name}"
+    assert not llm.calls
+
+
+def test_references_preserve_context_without_injecting_numbered_prompt_lines():
+    ref = RAGSearchResult(
+        source="空\n3. 其他", target="Void\n4. second", context="奖池\n5. 补充", score=0.9
+    )
+    pipe, _, _, llm = _make_pipeline(rag_results=[ref])
+    result = asyncio.run(pipe.translate_single("获得空"))
+    user_prompt = llm.calls[-1][-1]["content"]
+    assert "奖池" in user_prompt
+    assert not any(f"\n{i}. " in user_prompt for i in (3, 4, 5))
+    assert result.rag_references[0]["context"] == ref.context
+
+
+def test_optional_vision_failure_keeps_web_text_and_original_translation():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    pipe, _, _, llm = _make_pipeline(
+        diagnostics=_weak_recall_diag(), web_search=FakeWebSearch(results=_web_results())
+    )
+    pipe.vision_svc = SimpleNamespace(analyze_image=AsyncMock(side_effect=OSError("offline")))
+    result = asyncio.run(pipe.translate_single("凌霄破", enable_web_search=True))
+    assert result.status == "success"
+    assert result.web_search_triggered
+    assert "赛季限定外观" in llm.calls[-1][-1]["content"]
+
+
+def test_secondary_query_partial_library_failure_also_blocks_external_search(monkeypatch):
+    from dataclasses import replace
+
+    web = FakeWebSearch()
+    pipe, _, rag, _ = _make_pipeline(
+        diagnostics=_weak_recall_diag(), web_search=web, llm_response_fn=lambda _: "1. A\n2. B"
+    )
+    project = pipe._resolve_project(None, None, source_lang="zh", target_lang="en")
+    project = replace(project, rag_collections=("available", "offline"))
+    monkeypatch.setattr(pipe, "_resolve_project", lambda *args, **kwargs: project)
+
+    async def search(query, *, collection, **kwargs):
+        if collection == "offline":
+            raise RuntimeError("offline")
+        return [RAGSearchResult(source=query, target="example", score=0.42)]
+
+    monkeypatch.setattr(rag, "search", search)
+    results = asyncio.run(pipe.translate_dialog(["甲", "乙"], speakers=["A", "B"], enable_web_search=True))
+    assert "部分参考资料读取失败" in results[0].translation_reason
+    assert not web.calls
+
+
+@pytest.mark.parametrize("state", ["disabled", "deleted"])
+def test_project_reference_collection_respects_registry_state(tmp_path, monkeypatch, state):
+    from unittest.mock import AsyncMock
+
+    from app.services import rag_library_service as libraries
+
+    projects = tmp_path / "projects"
+    registry = libraries.RAGLibraryRegistry(tmp_path / "libraries.json")
+    monkeypatch.setattr(libraries, "get_rag_library_registry", lambda: registry)
+    library, _ = registry.register_collection(name="Reference", collection="reference")
+    _write_project(projects, "sample/zh-en", term_source="月", term_target="Moon",
+                   style="Demo", collection="default")
+    path = projects / "sample/zh-en/profile.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "reference_qdrant_collection": "reference"}))
+    reference = AsyncMock(spec=ReferenceCorpusService)
+    reference.render = ReferenceCorpusService.render
+    reference.search.return_value = []
+    pipe = TranslationPipeline(
+        TerminologyService(), FakeRAG(), StyleGuideService(), FakeLLM(response_fn=lambda _: "Moon"),
+        project_resources=ProjectResourceManager(ProjectRegistry(projects)), reference_corpus_svc=reference,
+    )
+    assert asyncio.run(pipe.translate_single("月", project_id="sample/zh-en")).status == "success"
+    reference.search.assert_awaited_once()
+    reference.search.reset_mock()
+    if state == "disabled":
+        registry.update(library.id, disabled=True)
+    else:
+        registry.delete(library.id)
+    assert asyncio.run(pipe.translate_single("月", project_id="sample/zh-en")).status == "success"
+    reference.search.assert_not_awaited()

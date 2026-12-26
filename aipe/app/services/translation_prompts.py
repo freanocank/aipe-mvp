@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
@@ -12,6 +11,7 @@ from app.schemas.web_search import WebSearchResult
 from app.services.language_prompts import (
     language_default_rules_section,
     language_preference_section,
+    prompt_line,
 )
 from app.services.project_service import ProjectProfile
 from app.services.style_guide_service import (
@@ -20,7 +20,9 @@ from app.services.style_guide_service import (
     StyleGuideService,
     content_type_mode,
 )
+from app.services.terminology_service import term_key
 from app.services.translation_memory import format_locked_tm_section
+from app.services.translation_output import required_markers
 
 BASE_SYSTEM = (
     "你是一名专业的游戏本地化译者，负责按项目语言方向翻译游戏文本。\n"
@@ -91,6 +93,7 @@ def build_single_messages(
     target_lang: str,
     web_refs: list[WebSearchResult] | None = None,
     project_context: str = "",
+    tag_rules: tuple[str, ...] = (),
     protected_tokens: list[str] | None = None,
 ) -> list[dict[str, str]]:
     system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
@@ -101,7 +104,7 @@ def build_single_messages(
             format_feedback_rules(content_type, target_lang),
             "## 待翻译文本",
             source,
-            _format_required_markers([source]),
+            _format_required_markers([source], tag_rules),
             (
                 "\n请以 JSON 格式输出（仅输出 JSON，不含任何其他文字或 markdown）：\n"
                 '{"translation": "目标语译文", "reason": "用中文简述翻译理由，说明采用了哪些术语/RAG例句/网络资料，'
@@ -125,6 +128,7 @@ def build_group_messages(
     web_refs: list[WebSearchResult] | None = None,
     locked_tm_results: list[TranslationResult | None] | None = None,
     project_context: str = "",
+    tag_rules: tuple[str, ...] = (),
     protected_tokens: list[list[str]] | None = None,
 ) -> list[dict[str, str]]:
     system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
@@ -148,12 +152,12 @@ def build_group_messages(
         [
             format_feedback_rules(content_type, target_lang),
             "## 源文本",
-            "\n".join(f"{index}. {source}" for index, source in enumerate(sources, 1)),
-            _format_required_markers(sources),
+            "\n".join(f"{index}. {prompt_line(source)}" for index, source in enumerate(sources, 1)),
+            _format_required_markers(sources, tag_rules),
             (
                 "## 输出格式（严格遵守）\n"
                 '逐行输出，每行格式为 `序号. {"translation": "目标语译文", "reason": "简述理由（中文，1句话）"}`，'
-                "序号与源文本编号严格对应，"
+                "行内换行用 JSON 转义序列 \\n 表示。序号与源文本编号严格对应，"
                 f"共 {len(sources)} 行。不要输出任何额外解释、标题或 Markdown。"
             ),
         ]
@@ -175,6 +179,7 @@ def build_dialog_messages(
     web_refs: list[WebSearchResult] | None = None,
     locked_tm_results: list[TranslationResult | None] | None = None,
     project_context: str = "",
+    tag_rules: tuple[str, ...] = (),
     protected_tokens: list[list[str]] | None = None,
 ) -> list[dict[str, str]]:
     system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
@@ -201,11 +206,11 @@ def build_dialog_messages(
             format_feedback_rules(content_type, target_lang),
             "## 对话内容",
             _format_dialog_lines(sources, speakers),
-            _format_required_markers(sources),
+            _format_required_markers(sources, tag_rules),
             (
                 "## 输出格式（严格遵守）\n"
                 '逐行输出，每行格式为 `序号. {"translation": "目标语译文", "reason": "简述理由（中文，1句话）"}`，'
-                "序号与对话编号严格对应，"
+                "行内换行用 JSON 转义序列 \\n 表示。序号与对话编号严格对应，"
                 f"共 {len(sources)} 行。不要重复输出说话人姓名，不要输出原文，"
                 "不要加任何解释、标题或 Markdown。"
             ),
@@ -310,19 +315,19 @@ def format_feedback_rules(content_type: ContentType, target_lang: str = "en") ->
     return "\n".join(lines)
 
 
-def _format_required_markers(sources: list[str]) -> str:
+def _format_required_markers(sources: list[str], tag_rules: tuple[str, ...]) -> str:
     rows = []
     for index, source in enumerate(sources, 1):
-        counts = Counter(re.findall(r'#[A-Z]|\{[^{}\n]*\}|</?[A-Za-z][^>\n]*>|%(?:\d+\$)?[sdif]', source))
+        counts = required_markers(source, tag_rules)
         if counts:
-            rows.append(f"{index}. " + ", ".join(f"{token} × {count}" for token, count in counts.items()))
+            rows.append(f"{index}. " + ", ".join(f"{prompt_line(token)} × {count}" for token, count in counts.items()))
     if not rows:
         return ""
     return (
         "## 输出前逐行检查\n"
         "完整翻译所有段落，包括背景描述。下列标记必须逐字保留且每种标记的次数必须相同；"
-        "每对颜色标签包裹对应的译文，不得合并相邻标记、删掉重复标记或改成其他颜色。"
-        "数值改写为英文词也必须保留其标签；变量不得替换成推测的具体值。\n"
+        "成对标签须正确嵌套。每对颜色标签包裹对应的译文，不得合并相邻标记、删掉重复标记或改成其他颜色。"
+        "未编号的 %s、%d 等参数必须保持原顺序。数值改写为英文词也必须保留其标签。变量不得替换成推测的具体值。\n"
         + "\n".join(rows)
     )
 
@@ -363,7 +368,7 @@ def _protected_section(tokens_by_text: list[list[str]]) -> list[str]:
     ]
     for index, tokens in enumerate(tokens_by_text, 1):
         if tokens:
-            lines.append(f"{index}. " + " → ".join(f"`{token}`" for token in tokens))
+            lines.append(f"{index}. " + " → ".join(f"`{prompt_line(token)}`" for token in tokens))
         else:
             lines.append(f"{index}. （无）")
     return ["## 强制 Tag 保护约束", "\n".join(lines)]
@@ -385,31 +390,34 @@ _MULTI_CANDIDATE_NOTE = (
 def _format_term_section(term_matches: list[TermEntry]) -> str:
     grouped: dict[str, list[TermEntry]] = {}
     for entry in term_matches:
-        grouped.setdefault(entry.source, []).append(entry)
+        grouped.setdefault(term_key(entry.source), []).append(entry)
 
     lines: list[str] = []
-    for source, entries in grouped.items():
+    for entries in grouped.values():
+        source = prompt_line(entries[0].source)
         if len(entries) > 1:
             lines.append(f"「{source}」{_MULTI_CANDIDATE_NOTE}")
         for entry in entries:
-            category = f"（{entry.category}）" if entry.category else ""
-            table = f"[{entry.table}]" if entry.table else ""
-            notes = f" — {entry.notes}" if entry.notes else ""
-            lines.append(f'- 「{source}」{category} → "{entry.target}"{table}{notes}')
+            category = f"（{prompt_line(entry.category)}）" if entry.category else ""
+            table = f"[{prompt_line(entry.table)}]" if entry.table else ""
+            notes = f" — {prompt_line(entry.notes)}" if entry.notes else ""
+            lines.append(f'- 「{prompt_line(entry.source)}」{category} → "{prompt_line(entry.target)}"{table}{notes}')
     return "\n".join(lines)
 
 
 def _format_dialog_lines(sources: list[str], speakers: list[str | None]) -> str:
     lines: list[str] = []
-    for index, source in enumerate(sources, 1):
-        speaker = (speakers[index - 1] or "").strip()
+    for index, raw in enumerate(sources, 1):
+        source = prompt_line(raw)
+        speaker = prompt_line((speakers[index - 1] or "").strip())
         lines.append(f"{index}. [{speaker}] {source}" if speaker else f"{index}. {source}")
     return "\n".join(lines)
 
 
 def _format_refs_section(references: list[RAGSearchResult]) -> str:
     return "\n".join(
-        f'{index}. [score={ref.score:.3f}] 「{ref.source}」 → "{ref.target}"'
+        f'{index}. [score={ref.score:.3f}] 「{prompt_line(ref.source)}」 → "{prompt_line(ref.target)}"'
+        + (f"（语境：{prompt_line(ref.context)}）" if ref.context else "")
         for index, ref in enumerate(references, 1)
     )
 
@@ -417,16 +425,16 @@ def _format_refs_section(references: list[RAGSearchResult]) -> str:
 def _format_web_section(web_refs: list[WebSearchResult]) -> str:
     blocks: list[str] = []
     for index, ref in enumerate(web_refs, 1):
-        site = f" — {ref.site_name}" if ref.site_name else ""
+        site = f" — {prompt_line(ref.site_name)}" if ref.site_name else ""
         lines = [
-            f"{index}. 「{ref.title}」{site}",
-            f"   摘要：{ref.snippet}",
-            f"   链接：{ref.url}",
+            f"{index}. 「{prompt_line(ref.title)}」{site}",
+            f"   摘要：{prompt_line(ref.snippet)}",
+            f"   链接：{prompt_line(ref.url)}",
         ]
         if ref.image_analysis:
-            lines.append(f"   配图视觉分析（多模态AI）：{ref.image_analysis}")
+            lines.append(f"   配图视觉分析（多模态AI）：{prompt_line(ref.image_analysis)}")
         elif ref.image_url:
-            lines.append(f"   配图：{ref.image_url}")
+            lines.append(f"   配图：{prompt_line(ref.image_url)}")
         blocks.append("\n".join(lines))
     return "\n".join(blocks)
 

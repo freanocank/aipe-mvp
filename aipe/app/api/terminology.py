@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 
 from app.config import Settings, get_settings
+from app.dependencies import check_upload_fields
 from app.errors import TerminologyError
 from app.schemas.terminology import (
     MultilingualTerminologyResponse,
@@ -21,11 +23,13 @@ from app.services.languages import (
 from app.services.project_service import (
     ProjectProfileError,
     ProjectResourceManager,
+    TerminologyTableNotFound,
     get_project_resource_manager,
 )
 from app.services.terminology_service import (
     TerminologyService,
     get_terminology_service,
+    term_key,
 )
 from app.utils.file_parser import (
     parse_multilingual_terminology_bytes,
@@ -66,17 +70,18 @@ def _resolve_languages(
 
 @router.post(
     "/upload",
+    dependencies=[Depends(check_upload_fields)],
     response_model=TerminologyUploadResponse,
     summary="上传术语表",
 )
 async def upload_terminology(
-    file: UploadFile = File(..., description="术语表文件，.xlsx / .xls / .csv"),
+    file: Annotated[UploadFile, File(description="术语表文件，.xlsx / .xls / .csv")],
+    svc: Annotated[TerminologyService, Depends(get_terminology_service)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
+    settings: Annotated[Settings, Depends(get_settings)],
     project_id: str | None = Query(None, description="项目档案 ID，如 wwm/zh-en；不填使用旧全局术语表"),
     source_lang: str | None = Query(None, description="源语言代码"),
     target_lang: str | None = Query(None, description="目标语言代码"),
-    svc: TerminologyService = Depends(get_terminology_service),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
-    settings: Settings = Depends(get_settings),
 ) -> TerminologyUploadResponse:
     resolved_source_lang, resolved_target_lang = _resolve_languages(
         project_id=project_id,
@@ -100,7 +105,9 @@ async def upload_terminology(
         raise HTTPException(status_code=413, detail=f"术语表不得超过 {settings.upload_max_bytes / 1_000_000:g} MB")
 
     try:
-        parsed = parse_terminology_bytes(content, filename)
+        parsed = parse_terminology_bytes(
+            content, filename, source_lang=resolved_source_lang, target_lang=resolved_target_lang,
+        )
     except TerminologyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -116,13 +123,13 @@ async def upload_terminology(
                 target_lang=resolved_target_lang,
             )
             if project_id
-            else svc
+            else svc.for_pair(resolved_source_lang, resolved_target_lang)
         )
     except ProjectProfileError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    previous_total = len(target_svc.entries)
-    previous_sources = set(target_svc.term_dict.keys())
+    previous_total = len(target_svc.candidates)
+    previous_sources = {term_key(term.source) for term in target_svc.candidates}
 
     if project_id:
         target_svc = project_resources.replace_terminology(
@@ -133,28 +140,28 @@ async def upload_terminology(
     else:
         target_svc.load(parsed)
 
-    new_sources = set(target_svc.term_dict.keys())
-    added = len(new_sources - previous_sources)
-    updated = len(new_sources & previous_sources)
+    # Only the uploaded rows were written. Named/linked tables also appear in the project view.
+    added = sum(term_key(row["source"]) not in previous_sources for row in parsed)
+    updated = len(parsed) - added
     logger.info(
         "术语表上传完成: filename=%s project_id=%s parsed=%d total=%d added=%d updated=%d duplicates=%d",
         filename,
         project_id,
         len(parsed),
-        len(target_svc.entries),
+        len(target_svc.candidates),
         added,
         updated,
         target_svc.duplicate_count,
     )
     return TerminologyUploadResponse(
-        total=len(target_svc.entries),
+        total=len(target_svc.candidates),
         added=added,
         updated=updated,
         source_lang=resolved_source_lang,
         target_lang=resolved_target_lang,
         message=(
             f"术语表加载成功，previous_total={previous_total}, "
-            f"duplicates_skipped={target_svc.duplicate_count}"
+            f"repeated_sources={target_svc.duplicate_count}"
         ),
     )
 
@@ -165,13 +172,13 @@ async def upload_terminology(
     summary="查询当前术语表",
 )
 async def list_terminology(
+    svc: Annotated[TerminologyService, Depends(get_terminology_service)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
     limit: int = 100,
     offset: int = 0,
     project_id: str | None = Query(None, description="项目档案 ID，如 wwm/zh-en；不填查询旧全局术语表"),
     source_lang: str | None = Query(None, description="源语言代码"),
     target_lang: str | None = Query(None, description="目标语言代码"),
-    svc: TerminologyService = Depends(get_terminology_service),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
 ) -> TerminologyListResponse:
     if limit < 1 or limit > 1000:
         raise HTTPException(status_code=400, detail="limit 取值范围 [1, 1000]")
@@ -190,13 +197,13 @@ async def list_terminology(
                 target_lang=resolved_target_lang,
             )
             if project_id
-            else svc
+            else svc.for_pair(resolved_source_lang, resolved_target_lang)
         )
     except ProjectProfileError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    items = target_svc.entries[offset : offset + limit]
+    items = target_svc.candidates[offset : offset + limit]
     return TerminologyListResponse(
-        total=len(target_svc.entries),
+        total=len(target_svc.candidates),
         items=items,
         source_lang=resolved_source_lang,
         target_lang=resolved_target_lang,
@@ -225,8 +232,8 @@ def _multilingual_response(
     summary="查询项目多语言术语宽表",
 )
 async def list_multilingual_terminology(
-    project_id: str = Query(..., min_length=1),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    project_id: Annotated[str, Query(min_length=1)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> MultilingualTerminologyResponse:
     try:
         profile = project_resources.profile(project_id)
@@ -238,14 +245,15 @@ async def list_multilingual_terminology(
 
 @router.post(
     "/multilingual/upload",
+    dependencies=[Depends(check_upload_fields)],
     response_model=MultilingualTerminologyResponse,
     summary="原子替换项目多语言术语宽表",
 )
 async def upload_multilingual_terminology(
-    project_id: str = Query(..., min_length=1),
-    file: UploadFile = File(...),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
-    settings: Settings = Depends(get_settings),
+    project_id: Annotated[str, Query(min_length=1)],
+    file: Annotated[UploadFile, File()],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> MultilingualTerminologyResponse:
     try:
         profile = project_resources.profile(project_id)
@@ -304,8 +312,8 @@ async def upload_multilingual_terminology(
     summary="列出项目下并存的术语表",
 )
 async def list_terminology_tables(
-    project_id: str = Query(..., min_length=1),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    project_id: Annotated[str, Query(min_length=1)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> TerminologyTablesResponse:
     try:
         tables = project_resources.terminology_tables(project_id)
@@ -316,16 +324,17 @@ async def list_terminology_tables(
 
 @router.post(
     "/tables/upload",
+    dependencies=[Depends(check_upload_fields)],
     response_model=TerminologyTablesResponse,
     summary="新增或覆盖一张具名术语表（不影响其它表）",
 )
 async def upload_terminology_table(
-    project_id: str = Query(..., min_length=1),
-    alias: str = Query(..., min_length=1, max_length=100),
+    project_id: Annotated[str, Query(min_length=1)],
+    alias: Annotated[str, Query(min_length=1, max_length=100)],
+    file: Annotated[UploadFile, File()],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
+    settings: Annotated[Settings, Depends(get_settings)],
     target_lang: str | None = Query(None),
-    file: UploadFile = File(...),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
-    settings: Settings = Depends(get_settings),
 ) -> TerminologyTablesResponse:
     try:
         profile = project_resources.profile(project_id)
@@ -339,6 +348,8 @@ async def upload_terminology_table(
     if len(content) > settings.upload_max_bytes:
         raise HTTPException(status_code=413, detail=f"术语表不得超过 {settings.upload_max_bytes / 1_000_000:g} MB")
     try:
+        if target_lang:
+            target_lang = target_lang.strip().lower()
         if target_lang and target_lang not in profile.target_langs:
             raise TerminologyError("所选目标语言不属于本项目，请切换工作语种后上传")
         parsed = parse_multilingual_terminology_bytes(content, filename, profile.target_langs, source_lang=profile.source_lang, default_target=target_lang or profile.target_lang)
@@ -367,18 +378,18 @@ async def upload_terminology_table(
 
 
 @router.delete(
-    "/tables/{alias}",
+    "/tables/{alias:path}",
     response_model=TerminologyTablesResponse,
     summary="删除一张术语表及其文件",
 )
 async def delete_terminology_table(
     alias: str,
-    project_id: str = Query(..., min_length=1),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    project_id: Annotated[str, Query(min_length=1)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> TerminologyTablesResponse:
     try:
         tables = project_resources.remove_terminology_table(project_id, alias)
-    except ProjectProfileError as exc:
+    except TerminologyTableNotFound as exc:
         raise HTTPException(
             status_code=404,
             detail={"code": "terminology_table_not_found", "message": str(exc)},

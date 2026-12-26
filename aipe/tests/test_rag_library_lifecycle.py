@@ -129,3 +129,177 @@ def test_upload_by_renamed_project_library_name_appends(tmp_path):
     assert existed and existing.id == library.id
     other, existed = registry.prepare("special", "新名", "project-two")
     assert not existed and other.id != library.id
+
+
+@pytest.mark.parametrize("action", ["disabled", "deleted"])
+def test_inactive_library_cannot_reenter_pipeline_via_fallback_or_override(tmp_path, monkeypatch, action):
+    from app.services.rag_library_service import resolve_collections
+    from tests.pipeline_fakes import make_pipeline
+
+    registry = _registry(tmp_path)
+    library = _created(registry, "special", "月光")
+    monkeypatch.setattr("app.services.rag_library_service.get_rag_library_registry", lambda: registry)
+    if action == "disabled":
+        registry.update(library.id, disabled=True)
+    else:
+        registry.delete(library.id)
+    assert resolve_collections(None, library.collection) == []
+    assert resolve_collections([library.id], library.collection) == []
+    pipe, _, rag, _ = make_pipeline()
+    rag.collection = library.collection
+    for value in (None, library.collection):
+        assert not pipe._resolve_project(None, value, source_lang=None, target_lang=None).rag_collections
+    assert resolve_collections(None, "unregistered") == ["unregistered"]
+
+
+def test_group_and_alias_updates_must_not_create_ambiguous_library_names(tmp_path):
+    registry = _registry(tmp_path)
+    one = _created(registry, "global", "Main")
+    two = _created(registry, "global", "Two")
+    with pytest.raises(RAGLibraryError):
+        registry.update(two.id, alias=" MAIN  ")
+    assert registry.prepare("global", "Main") == (one, True)
+    assert registry.prepare("global", "Two") == (two, True)
+
+
+def test_late_library_registration_cannot_undo_an_edit_or_delete(tmp_path):
+    registry = _registry(tmp_path)
+    pending = _created(registry, "special", "Items")
+    updated = registry.update(pending.id, alias="Equipment", disabled=True)
+    registry.save(pending)
+    assert registry.list() == [updated]
+    registry.delete(pending.id)
+    with pytest.raises(RAGLibraryError):
+        registry.save(pending)
+    assert registry.list() == []
+
+
+def test_global_read_prefers_first_active_library(tmp_path):
+    registry = _registry(tmp_path)
+    first = _created(registry, "global", "Main")
+    second = _created(registry, "global", "Items")
+    registry.update(first.id, disabled=True)
+    assert registry.resolve("global") == second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["none", "one", "two"])
+async def test_knowledge_project_search_uses_same_library_selection(tmp_path, monkeypatch, selection):
+    from types import SimpleNamespace
+
+    from app.api.knowledge_base import search_knowledge_bases
+    from app.schemas.knowledge_base import KnowledgeSearchRequest
+    from app.schemas.rag import RAGSearchResult
+    from app.services.rag_service import RAGService
+
+    registry = _registry(tmp_path)
+    first = _created(registry, "special", "First")
+    second = _created(registry, "global", "Second")
+    inactive = _created(registry, "special", "Old")
+    registry.update(inactive.id, disabled=True)
+    monkeypatch.setattr("app.services.rag_library_service.get_rag_library_registry", lambda: registry)
+    monkeypatch.setattr("app.api.knowledge_base.get_knowledge_base_registry", lambda: None)
+    selected = {"none": [], "one": [first], "two": [first, second]}[selection]
+    profile = SimpleNamespace(
+        qdrant_collection="unused", rag_library_ids=[lib.id for lib in [inactive, *selected]],
+        source_lang="zh", target_lang="ja", target_langs=("ja",),
+    )
+    calls = []
+
+    class Service:
+        search_collections = RAGService.search_collections
+
+        async def search(self, query, *, collection, source_lang, target_lang, **kw):
+            calls.append((collection, source_lang, target_lang))
+            return [RAGSearchResult(source=query, target=collection, score=1)]
+
+    result = await search_knowledge_bases(
+        KnowledgeSearchRequest(query="月", kb_scopes=["project_rag"], project_id="demo"),
+        svc=Service(), projects=SimpleNamespace(profile=lambda _: profile),
+    )
+    assert calls == [(library.collection, "zh", "ja") for library in selected]
+    assert [row.target for row in result.results_by_scope["project_rag"]] == [lib.collection for lib in selected]
+
+
+@pytest.mark.parametrize("mutation", [
+    {"disabled": 0}, {"alias": ["text"]}, {"owner_project_id": ["owner"]}, {"scope": "unexpected"},
+    {"collection": "wrong\x00name"}, {"name": "\ud800"}, {"alias": 123},
+])
+def test_malformed_library_is_rejected_before_another_write(tmp_path, mutation):
+    registry = _registry(tmp_path)
+    name = _created(registry, "global", "Main").id
+    data = json.loads(registry.path.read_bytes())
+    data["items"][0].update(mutation)
+    before = json.dumps(data).encode()
+    registry.path.write_bytes(before)
+    with pytest.raises(RAGLibraryError):
+        registry.update(name, disabled=True)
+    assert registry.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("bad", [
+    '{}', '{"items":{}}', '{"items":[],"items":[]}', '{"items":[],"version":2}',
+    '{"version":true,"items":[]}', '{"items":[],"deleted_collections":[""]}',
+])
+def test_malformed_library_envelope_cannot_be_treated_as_an_empty_registry(tmp_path, bad):
+    registry = _registry(tmp_path)
+    registry.path.write_text(bad)
+    with pytest.raises(RAGLibraryError):
+        registry.register_collection(collection="new", name="Main")
+    assert registry.path.read_text() == bad
+
+
+@pytest.mark.parametrize("mutation", ["duplicate_collection", "also_deleted"])
+def test_library_collection_is_bound_exactly_once(tmp_path, mutation):
+    registry = _registry(tmp_path)
+    library = _created(registry, "global", "Main")
+    data = json.loads(registry.path.read_bytes())
+    if mutation == "also_deleted":
+        data["deleted_collections"] = [library.collection]
+    else:
+        data["items"].append({**data["items"][0], "id": "other", "name": "Second"})
+    registry.path.write_text(json.dumps(data))
+    with pytest.raises(RAGLibraryError):
+        registry.snapshot()
+
+
+def test_legacy_adoption_never_revives_a_deleted_collection_or_hides_another_library(tmp_path):
+    registry = _registry(tmp_path)
+    original = _created(registry, "global", "Demo")
+    other, existed = registry.register_collection(name=" DEMO ", collection="another")
+    assert not existed and other.display_name.casefold() != original.display_name.casefold()
+    assert registry.prepare("global", other.display_name) == (other, True)
+    assert registry.prepare("global", "Demo") == (original, True)
+    registry.delete(other.id)
+    with pytest.raises(RAGLibraryError):
+        registry.register_collection(name="late", collection="another")
+    assert registry.list() == [original]
+
+
+@pytest.mark.parametrize("field", ["name", "alias", "collection"])
+def test_invalid_library_write_keeps_good_registry_readable(tmp_path, field):
+    registry = _registry(tmp_path)
+    original = _created(registry, "global", "Main")
+    before = registry.path.read_bytes()
+    with pytest.raises(RAGLibraryError):
+        if field == "name":
+            registry.save(registry.prepare("global", "M\x00ain")[0])
+        elif field == "alias":
+            registry.update(original.id, alias="bad\x00alias")
+        else:
+            registry.register_collection(name="Other", collection="bad\x00collection")
+    assert registry.list() == [original]
+    assert registry.path.read_bytes() == before
+
+
+def test_claim_preserves_distinct_names_in_the_project_scope(tmp_path):
+    registry = _registry(tmp_path)
+    owner = "game/zh-en"
+    kept, _ = registry.prepare("special", "Story", owner)
+    registry.save(kept)
+    moved, _ = registry.register_collection(name="story", collection="historical")
+    registry.claim_project_collection(moved.collection, owner)
+    claimed = registry.resolve("special", moved.id)
+    assert claimed.owner_project_id == owner
+    assert claimed.display_name.casefold() != kept.display_name.casefold()
+    assert registry.prepare("special", claimed.display_name, owner) == (claimed, True)

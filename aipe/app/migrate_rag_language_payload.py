@@ -3,21 +3,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
+from contextlib import ExitStack
 
 from qdrant_client import AsyncQdrantClient
 
 from app.config import get_settings
 from app.services.project_service import get_project_registry
 from app.services.rag_library_service import get_rag_library_registry
+from app.services.rag_service import require_completed, scroll_pages
+from app.utils.progress_tracker import CorpusRevisions
 
 
 async def migrate(*, apply: bool) -> int:
     settings = get_settings()
-    client = AsyncQdrantClient(
-        host=settings.qdrant_host,
-        port=settings.qdrant_port,
-        timeout=30.0,
-    )
     bindings: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     libraries = {item.id: item for item in get_rag_library_registry().list()}
     ambiguous = {
@@ -48,6 +46,12 @@ async def migrate(*, apply: bool) -> int:
         if profile.reference_qdrant_collection:
             ambiguous.add(profile.reference_qdrant_collection)
 
+    revisions = CorpusRevisions(settings.progress_dir)
+    client = AsyncQdrantClient(
+        host=settings.qdrant_host,
+        port=settings.qdrant_port,
+        timeout=30.0,
+    )
     changed = 0
     try:
         for collection, projects in sorted(bindings.items()):
@@ -61,36 +65,27 @@ async def migrate(*, apply: bool) -> int:
             if not await client.collection_exists(collection):
                 print(f"SKIP {collection}: collection absent")
                 continue
-            offset = None
+            expected = revisions.snapshot((collection,)).get(collection, "") if apply else None
             collection_changed = 0
-            while True:
-                points, next_offset = await client.scroll(
-                    collection_name=collection,
-                    limit=256,
-                    offset=offset,
-                    with_payload=True,
-                    with_vectors=False,
-                )
-                missing = [
-                    point.id
-                    for point in points
-                    if not (point.payload or {}).get("source_lang")
-                    and not (point.payload or {}).get("target_lang")
-                ]
-                if apply and missing:
-                    await client.set_payload(
-                        collection_name=collection,
-                        payload={
-                            "source_lang": source_lang,
-                            "target_lang": target_lang,
-                        },
-                        points=missing,
-                        wait=True,
-                    )
-                collection_changed += len(missing)
-                if next_offset is None:
-                    break
-                offset = next_offset
+            # A no-op migration must not invalidate any translations. Acquire the
+            # writer only on first mutation and recheck the version read before scanning.
+            with ExitStack() as stack:
+                async for points in scroll_pages(client, collection, limit=256, with_payload=True, with_vectors=False):
+                    missing = [
+                        point.id for point in points
+                        if not (point.payload or {}).get("source_lang")
+                        and not (point.payload or {}).get("target_lang")
+                    ]
+                    if apply and missing:
+                        if not collection_changed:
+                            stack.enter_context(revisions.writing(collection, expected=expected))
+                        result = await client.set_payload(
+                            collection_name=collection,
+                            payload={"source_lang": source_lang, "target_lang": target_lang},
+                            points=missing, wait=True,
+                        )
+                        require_completed(result)
+                    collection_changed += len(missing)
             changed += collection_changed
             action = "UPDATED" if apply else "WOULD_UPDATE"
             print(

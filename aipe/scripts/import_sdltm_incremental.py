@@ -11,15 +11,15 @@ import argparse
 import asyncio
 import json
 import logging
-import re
 import sqlite3
 import time
-import uuid
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Iterable
+from contextlib import closing
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 STATUS_RANK: dict[str, int] = {
     "Designer Reviewed": 1,
@@ -28,7 +28,6 @@ STATUS_RANK: dict[str, int] = {
     "Done": 4,
 }
 
-_ID_NAMESPACE = uuid.UUID("0a8c1d8c-5e22-4f7a-9a5e-9c6f4a2d3b11")
 _DEFAULT_PROGRESS = Path("data/progress/sdltm_incremental_import_20260629.json")
 _DEFAULT_BATCH_SIZE = 30
 _DEFAULT_EMBED_CONCURRENCY = 2
@@ -51,6 +50,13 @@ class Candidate:
 class ExistingPoint:
     point_id: Any
     status: str | None
+    context: str | None = None
+    metadata: dict | None = None
+    protected: bool = False
+    replaces: tuple[str | int, ...] = ()
+
+    def same_sense(self, other: ExistingPoint) -> bool:
+        return self.context == other.context and self.metadata == other.metadata
 
 
 @dataclass
@@ -58,6 +64,8 @@ class ImportPlan:
     to_embed: list[Candidate]
     to_clone: list[tuple[Candidate, Any, list[Any]]]
     skipped_existing: int
+    skipped_protected: int = 0
+    to_retire: list[str | int] = field(default_factory=list)
 
     @property
     def embedding_sources(self) -> set[str]:
@@ -90,13 +98,7 @@ def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def _clean_text(text: str) -> str:
-    text = text.replace("\xa0", " ")
-    text = re.sub(r"[ \t\r\n]+", " ", text)
-    return text.strip()
-
-
-def extract_segment_text(segment_xml: str) -> str:
+def extract_segment_text(segment_xml: str, *, expected_lang: str | None = None) -> str:
     """Extract visible segment text from SDLTM XML.
 
     SDLTM stores segment text and inline tag metadata in the same XML. Only
@@ -108,6 +110,13 @@ def extract_segment_text(segment_xml: str) -> str:
     except ET.ParseError as exc:
         raise ValueError(f"SDLTM segment XML 解析失败: {exc}") from exc
 
+    if expected_lang:
+        for elem in root:
+            if _local_name(elem.tag) != "CultureName" or not elem.text:
+                continue
+            primary = elem.text.strip().lower().replace("_", "-").split("-")[0]
+            if primary and primary != expected_lang:
+                raise ValueError("SDLTM 文件内声明的语言与选择的语言对不一致")
     parts: list[str] = []
     for elem in root.iter():
         if _local_name(elem.tag) != "Text":
@@ -117,12 +126,15 @@ def extract_segment_text(segment_xml: str) -> str:
             parts.extend("".join(v.itertext()) for v in value_children)
         else:
             parts.append("".join(elem.itertext()))
-    return _clean_text("".join(parts))
+    return "".join(parts).strip()
 
 
 def point_id_for(candidate: Candidate) -> str:
-    raw = f"{candidate.source_lang}\x1f{candidate.target_lang}\x1f{candidate.source}\x1f{candidate.target}\x1f{candidate.status or ''}"
-    return str(uuid.uuid5(_ID_NAMESPACE, raw))
+    from app.schemas.rag import CorpusEntry
+    from app.services.rag_service import corpus_identity, corpus_point_id
+
+    entry = CorpusEntry(source=candidate.source, target=candidate.target, status=candidate.status)
+    return corpus_point_id(corpus_identity(entry, candidate.source_lang, candidate.target_lang))
 
 
 def best_candidate_by_pair(
@@ -131,15 +143,26 @@ def best_candidate_by_pair(
     """Deduplicate incoming TM by pair and keep the highest quality status."""
     selected: dict[tuple[str, str], Candidate] = {}
     skipped = 0
+    language_pair = None
     for candidate in candidates:
-        key = (candidate.source, candidate.target)
-        current = selected.get(key)
-        if current is None:
-            selected[key] = candidate
+        pair = (candidate.source_lang, candidate.target_lang)
+        if language_pair is None:
+            language_pair = pair
+        elif language_pair != pair:
+            raise ValueError("一次 SDLTM 导入只能处理一个语言对")
+        key = candidate.source.strip(), candidate.target.strip()
+        if not all(key):
+            skipped += 1
             continue
-        if status_rank(candidate.status) < status_rank(current.status):
-            selected[key] = candidate
-        skipped += 1
+        current = selected.get(key)
+        if current is not None:
+            skipped += 1
+            if status_rank(candidate.status) >= status_rank(current.status):
+                continue
+        selected[key] = (
+            candidate if key == (candidate.source, candidate.target)
+            else replace(candidate, source=key[0], target=key[1])
+        )
     return selected, skipped
 
 
@@ -148,32 +171,43 @@ def plan_incremental_import(
     existing_by_pair: dict[tuple[str, str], list[ExistingPoint]],
 ) -> ImportPlan:
     """Plan import actions without requiring new embeddings for existing pairs."""
-    to_embed: list[Candidate] = []
-    to_clone: list[tuple[Candidate, Any, list[Any]]] = []
-    skipped_existing = 0
-
+    plan = ImportPlan(to_embed=[], to_clone=[], skipped_existing=0)
     for key, candidate in candidates_by_pair.items():
-        existing_points = existing_by_pair.get(key, [])
-        if not existing_points:
-            to_embed.append(candidate)
+        points = existing_by_pair.get(key, [])
+        if not points:
+            plan.to_embed.append(candidate)
+            continue
+        if any(point.protected for point in points):
+            # SDLTM cannot decide whether a document has been re-enabled.
+            plan.skipped_protected += 1
             continue
 
-        candidate_rank = status_rank(candidate.status)
-        best_existing_rank = min(status_rank(p.status) for p in existing_points)
-        if best_existing_rank <= candidate_rank:
-            skipped_existing += 1
+        best = min(points, key=lambda p: status_rank(p.status))
+        if status_rank(best.status) <= status_rank(candidate.status):
+            plan.skipped_existing += 1
+            # The replacement may have been confirmed just before a crash.
+            # Only finish a retirement for this exact pair, sense and upgrade.
+            for current in points:
+                if (not current.replaces or current.status != candidate.status
+                        or current.point_id != point_id_for(candidate)):
+                    continue
+                plan.to_retire.extend(
+                    point.point_id for point in points
+                    if point.point_id in current.replaces and point.same_sense(current)
+                    and status_rank(point.status) > status_rank(current.status)
+                )
             continue
-
-        reusable = min(existing_points, key=lambda p: status_rank(p.status))
-        to_clone.append((candidate, reusable.point_id, [p.point_id for p in existing_points]))
-
-    return ImportPlan(to_embed=to_embed, to_clone=to_clone, skipped_existing=skipped_existing)
+        obsolete = [point.point_id for point in points if point.same_sense(best)]
+        plan.to_clone.append((candidate, best.point_id, obsolete))
+    return plan
 
 
-def iter_sdltm_candidates(path: Path, default_status: str | None = None) -> Iterable[Candidate]:
+def iter_sdltm_candidates(
+    path: Path, default_status: str | None = None, *, source_lang: str = "zh", target_lang: str = "en",
+) -> Iterable[Candidate]:
     status = status_for_path(path, default_status=default_status)
-    uri = f"file:{path}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """
@@ -186,16 +220,19 @@ def iter_sdltm_candidates(path: Path, default_status: str | None = None) -> Iter
             """
         )
         for row in rows:
-            source = extract_segment_text(row["source_segment"])
-            target = extract_segment_text(row["target_segment"])
+            source = extract_segment_text(row["source_segment"], expected_lang=source_lang)
+            target = extract_segment_text(row["target_segment"], expected_lang=target_lang)
             if source and target:
-                yield Candidate(source=source, target=target, status=status, source_file=path.name)
+                yield Candidate(source, target, status, path.name, source_lang, target_lang)
 
 
 def load_candidates(
     tm_dir: Path,
     limit: int = 0,
     default_status: str | None = None,
+    *,
+    source_lang: str = "zh",
+    target_lang: str = "en",
 ) -> tuple[list[Candidate], dict[str, int]]:
     paths = sorted(tm_dir.glob("*.sdltm"))
     if not paths:
@@ -205,7 +242,9 @@ def load_candidates(
     counts: dict[str, int] = {}
     for path in paths:
         count = 0
-        for candidate in iter_sdltm_candidates(path, default_status=default_status):
+        for candidate in iter_sdltm_candidates(
+            path, default_status=default_status, source_lang=source_lang, target_lang=target_lang,
+        ):
             candidates.append(candidate)
             count += 1
             if limit and len(candidates) >= limit:
@@ -216,32 +255,36 @@ def load_candidates(
 
 
 async def scan_existing_pairs(client: Any, collection: str, limit: int, source_lang: str, target_lang: str) -> dict[tuple[str, str], list[ExistingPoint]]:
-    from app.services.rag_service import _language_filter
+    from app.services.rag_service import _language_filter, scroll_pages
 
     existing: dict[tuple[str, str], list[ExistingPoint]] = defaultdict(list)
-    offset = None
     scanned = 0
-    while True:
-        points, offset = await client.scroll(
-            collection_name=collection,
-            limit=limit,
-            offset=offset,
-            scroll_filter=_language_filter(source_lang, target_lang),
-            with_payload=["source", "target", "status"],
-            with_vectors=False,
-        )
+    async for points in scroll_pages(
+        client, collection, limit=limit, scroll_filter=_language_filter(source_lang, target_lang),
+        with_payload=["source", "target", "status", "context", "metadata", "disabled", "sdltm_replaces"],
+        with_vectors=False,
+    ):
         for point in points:
             payload = point.payload or {}
-            source = _clean_text(str(payload.get("source") or ""))
-            target = _clean_text(str(payload.get("target") or ""))
-            if not source or not target:
+            source, target = payload.get("source"), payload.get("target")
+            if not isinstance(source, str) or not isinstance(target, str) or not source.strip() or not target.strip():
                 continue
-            existing[(source, target)].append(ExistingPoint(point.id, payload.get("status") or None))
+            metadata = payload.get("metadata") or {}
+            status = payload.get("status")
+            protected = (
+                bool(payload.get("disabled")) or not isinstance(metadata, dict)
+                or metadata.get("kind") == "knowledge_chunk" or bool(metadata.get("file_id"))
+                or bool(metadata.get("disabled"))
+            )
+            replaces = payload.get("sdltm_replaces")
+            existing[source.strip(), target.strip()].append(ExistingPoint(
+                point.id, status if isinstance(status, str) else None,
+                context=payload.get("context"), metadata=metadata or None,
+                protected=protected, replaces=tuple(replaces) if isinstance(replaces, list) else (),
+            ))
         scanned += len(points)
         if scanned and scanned % (limit * 10) == 0:
             logger.info("已扫描 Qdrant payload: %d", scanned)
-        if offset is None:
-            break
     logger.info("Qdrant payload 扫描完成: points=%d unique_pairs=%d", scanned, len(existing))
     return dict(existing)
 
@@ -263,6 +306,8 @@ def _summary_dict(
         "incoming_unique_pairs": incoming_unique,
         "incoming_duplicates_skipped": incoming_duplicates_skipped,
         "skipped_existing_better_or_equal": plan.skipped_existing,
+        "skipped_protected": plan.skipped_protected,
+        "pending_retirements": len(plan.to_retire),
         "new_pairs_need_embedding": len(plan.to_embed),
         "unique_sources_need_embedding": len(plan.embedding_sources),
         "pairs_upgraded_by_vector_reuse": len(plan.to_clone),
@@ -295,12 +340,30 @@ def _point_payload(candidate: Candidate) -> dict[str, Any]:
     }
 
 
+async def _retire_points(client: Any, collection: str, obsolete: list[Any]) -> None:
+    from qdrant_client import models
+
+    from app.services.rag_service import require_completed
+
+    for chunk in _iter_batches(list(dict.fromkeys(obsolete)), 128):
+        result = await client.delete(
+            collection_name=collection, points_selector=models.PointIdsList(points=chunk), wait=True,
+        )
+        require_completed(result)
+
+
 async def _upsert_clone_upgrades(client: Any, collection: str, clone_actions: list[tuple[Candidate, Any, list[Any]]]) -> int:
     if not clone_actions:
         return 0
 
     from qdrant_client import models
-    from app.services.rag_service import _VEC_DENSE, _VEC_SPARSE, _to_sparse
+
+    from app.services.rag_service import (
+        _VEC_DENSE,
+        _VEC_SPARSE,
+        _to_sparse,
+        require_completed,
+    )
 
     upgraded = 0
     for chunk in _iter_batches(clone_actions, 128):
@@ -309,32 +372,40 @@ async def _upsert_clone_upgrades(client: Any, collection: str, clone_actions: li
             collection_name=collection,
             ids=reuse_ids,
             with_vectors=True,
-            with_payload=False,
+            with_payload=["context", "metadata"],
         )
-        vectors_by_id = {r.id: r.vector for r in records}
+        by_id = {record.id: record for record in records}
         points = []
         delete_ids: list[Any] = []
         for candidate, reuse_id, obsolete_ids in chunk:
-            vector = vectors_by_id.get(reuse_id)
+            record = by_id.get(reuse_id)
+            vector = getattr(record, "vector", None)
             if not isinstance(vector, dict) or _VEC_DENSE not in vector:
                 raise RuntimeError(f"无法复用 existing vector: point_id={reuse_id}")
+            new_id = point_id_for(candidate)
+            prior = getattr(record, "payload", None) or {}
+            payload = _point_payload(candidate)
+            for name in ("context", "metadata"):
+                if name in prior:
+                    payload[name] = prior[name]
+            # Persist the exact superseded IDs with the replacement, so a
+            # restart never needs to infer which lower-ranked rows to retire.
+            payload["sdltm_replaces"] = [key for key in obsolete_ids if key != new_id]
             points.append(
                 models.PointStruct(
-                    id=point_id_for(candidate),
+                    id=new_id,
                     vector={
                         _VEC_DENSE: vector[_VEC_DENSE],
                         _VEC_SPARSE: _to_sparse(candidate.source),
                     },
-                    payload=_point_payload(candidate),
+                    payload=payload,
                 )
             )
             delete_ids.extend(obsolete_ids)
-        await client.upsert(collection_name=collection, points=points, wait=True)
-        await client.delete(
-            collection_name=collection,
-            points_selector=models.PointIdsList(points=list(dict.fromkeys(delete_ids))),
-            wait=True,
-        )
+        result = await client.upsert(collection_name=collection, points=points, wait=True)
+        require_completed(result)
+        retained = {point.id for point in points}
+        await _retire_points(client, collection, [key for key in delete_ids if key not in retained])
         upgraded += len(points)
         logger.info("复用向量升级完成: %d/%d", upgraded, len(clone_actions))
     return upgraded
@@ -353,42 +424,47 @@ async def _embed_and_upsert_new(
         return 0
 
     from qdrant_client import models
-    from app.dependencies import get_llm_service
-    from app.services.rag_service import _VEC_DENSE, _VEC_SPARSE, _to_sparse
 
+    from app.dependencies import get_llm_service
+    from app.services.rag_service import (
+        _VEC_DENSE,
+        _VEC_SPARSE,
+        _to_sparse,
+        gather_or_cancel,
+        require_completed,
+    )
+
+    if min(batch_size, concurrency) <= 0:
+        raise ValueError("batch size and concurrency must be positive")
     llm_svc = get_llm_service()
     source_to_candidates: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in candidates:
         source_to_candidates[candidate.source].append(candidate)
     sources = list(source_to_candidates)
-    chunks = list(_iter_batches(sources, batch_size))
-    sem = asyncio.Semaphore(max(1, concurrency))
-    lock = asyncio.Lock()
+    chunks = _iter_batches(sources, batch_size)
+    total_batches = (len(sources) + batch_size - 1) // batch_size
     inserted = 0
 
-    async def worker(chunk: list[str]) -> None:
+    async def worker() -> None:
         nonlocal inserted
-        async with sem:
+        for chunk in chunks:
             vectors = await llm_svc.embed_batch(chunk)
-            points = []
-            for source, vector in zip(chunk, vectors):
-                for candidate in source_to_candidates[source]:
-                    points.append(
-                        models.PointStruct(
-                            id=point_id_for(candidate),
-                            vector={
-                                _VEC_DENSE: vector,
-                                _VEC_SPARSE: _to_sparse(candidate.source),
-                            },
-                            payload=_point_payload(candidate),
-                        )
-                    )
-            await client.upsert(collection_name=collection, points=points, wait=True)
-        async with lock:
+            points = [
+                models.PointStruct(
+                    id=point_id_for(candidate),
+                    vector={_VEC_DENSE: vector, _VEC_SPARSE: _to_sparse(source)},
+                    payload=_point_payload(candidate),
+                )
+                for source, vector in zip(chunk, vectors, strict=True)
+                for candidate in source_to_candidates[source]
+            ]
+            result = await client.upsert(collection_name=collection, points=points, wait=True)
+            require_completed(result)
+            # No await between incrementing the counter and saving the summary.
             inserted += len(points)
             summary["inserted_new_pairs"] = inserted
             summary["embedding_batches_completed"] = summary.get("embedding_batches_completed", 0) + 1
-            summary["embedding_batches_total"] = len(chunks)
+            summary["embedding_batches_total"] = total_batches
             summary["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
             _save_json(progress_path, summary)
             logger.info(
@@ -396,28 +472,35 @@ async def _embed_and_upsert_new(
                 inserted,
                 len(candidates),
                 summary["embedding_batches_completed"],
-                len(chunks),
+                total_batches,
             )
 
-    await asyncio.gather(*(worker(chunk) for chunk in chunks))
-    if hasattr(llm_svc, "aclose"):
+    try:
+        await gather_or_cancel(worker() for _ in range(min(concurrency, total_batches)))
+        return inserted
+    finally:
         await llm_svc.aclose()
-    return inserted
 
 
 async def _ensure_collection_for_import(client: Any, collection: str, settings: Any, *, commit: bool) -> bool:
     from qdrant_client import models
     from qdrant_client.http.exceptions import UnexpectedResponse
+
     from app.services.llm_service import LLMService
     from app.services.rag_service import _VEC_DENSE, _VEC_SPARSE
 
     try:
         await client.get_collection(collection)
         return True
-    except (UnexpectedResponse, ValueError):
-        if not commit:
-            logger.info("collection 不存在，dry-run 按空库规划: %s", collection)
-            return False
+    except UnexpectedResponse as exc:
+        if exc.status_code != 404:
+            raise
+    except ValueError as exc:
+        # Qdrant local mode reports missing collections via ValueError.
+        if not str(exc).startswith("missing:") and "not found" not in str(exc).lower():
+            raise
+    if not commit:
+        return False
 
     llm_svc = LLMService(settings)
     try:
@@ -449,24 +532,33 @@ async def _ensure_collection_for_import(client: Any, collection: str, settings: 
 
 async def run(args: argparse.Namespace) -> dict[str, Any]:
     from qdrant_client import AsyncQdrantClient
+
     from app.config import get_settings
-
-    settings = get_settings()
     from app.services.languages import resolve_optional_language_pair
+    from app.utils.progress_tracker import CorpusRevisions
 
+    if min(args.batch_size, args.embedding_concurrency, args.scroll_limit) <= 0 or args.limit < 0:
+        raise ValueError("batch size, concurrency, scroll limit must be positive and limit nonnegative")
+    progress_paths = (args.progress.resolve(), args.progress.with_suffix(args.progress.suffix + ".tmp").resolve())
+    if any(path.resolve() in progress_paths for path in args.tm_dir.glob("*.sdltm")):
+        raise ValueError("--progress 及其临时文件不能覆盖语料文件")
+    settings = get_settings()
+    revisions = CorpusRevisions(getattr(settings, "progress_dir", args.progress.parent))
     source_lang, target_lang = resolve_optional_language_pair(args.source_lang, args.target_lang)
+    if not source_lang or not target_lang:
+        raise ValueError("SDLTM 需要明确的语言对")
     collection = args.collection or settings.qdrant_collection
     candidates, per_file_counts = load_candidates(
         args.tm_dir,
         limit=args.limit,
-        default_status=args.default_status,
+        default_status=args.default_status, source_lang=source_lang, target_lang=target_lang,
     )
-    candidates = [replace(c, source_lang=source_lang, target_lang=target_lang) for c in candidates]
     selected, incoming_duplicates = best_candidate_by_pair(candidates)
 
     client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port, timeout=60.0)
     try:
-        collection_exists = await _ensure_collection_for_import(client, collection, settings, commit=args.commit)
+        expected = revisions.snapshot((collection,)).get(collection, "") if args.commit else None
+        collection_exists = await _ensure_collection_for_import(client, collection, settings, commit=False)
         existing = await scan_existing_pairs(client, collection, args.scroll_limit, source_lang, target_lang) if collection_exists else {}
         plan = plan_incremental_import(selected, existing)
         summary = _summary_dict(
@@ -484,18 +576,27 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         if not args.commit:
             return summary
 
-        upgraded = await _upsert_clone_upgrades(client, collection, plan.to_clone)
-        summary["upgraded_by_vector_reuse"] = upgraded
-        _save_json(args.progress, summary)
-        inserted = await _embed_and_upsert_new(
-            client=client,
-            collection=collection,
-            candidates=plan.to_embed,
-            batch_size=args.batch_size,
-            concurrency=args.embedding_concurrency,
-            progress_path=args.progress,
-            summary=summary,
-        )
+        summary["upgraded_by_vector_reuse"] = 0
+        inserted = 0
+        if not collection_exists or plan.to_clone or plan.to_embed or plan.to_retire:
+            # Do not publish a plan computed against a collection that has since changed.
+            with revisions.writing(collection, expected=expected):
+                if not collection_exists:
+                    await _ensure_collection_for_import(client, collection, settings, commit=True)
+                if plan.to_retire:
+                    await _retire_points(client, collection, plan.to_retire)
+                    summary["pending_retirements"] = 0
+                summary["upgraded_by_vector_reuse"] = await _upsert_clone_upgrades(client, collection, plan.to_clone)
+                _save_json(args.progress, summary)
+                inserted = await _embed_and_upsert_new(
+                    client=client,
+                    collection=collection,
+                    candidates=plan.to_embed,
+                    batch_size=args.batch_size,
+                    concurrency=args.embedding_concurrency,
+                    progress_path=args.progress,
+                    summary=summary,
+                )
         summary["inserted_new_pairs"] = inserted
         summary["dry_run"] = False
         summary["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")

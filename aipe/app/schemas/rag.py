@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.services.languages import normalize_language_code
+from app.services.rag_library_service import RAGLibraryError, normalize_library_name
 
 # 优先级越小 = 质量越高；未知状态统一 99
 PRIORITY_RANK: dict[str, int] = {
@@ -200,8 +201,13 @@ class RAGLibraryUpdateRequest(BaseModel):
     def _strip_alias(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = " ".join(value.split())
-        return cleaned or None
+        # Preserve the wire limit for padded input and apply the stored-name limit after folding spaces.
+        if not value.strip():
+            return None
+        try:
+            return normalize_library_name(value)
+        except RAGLibraryError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class RAGLibraryListResponse(BaseModel):

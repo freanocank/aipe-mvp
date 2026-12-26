@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Literal
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
+from typing import Annotated, Literal
 
 from fastapi import (
     APIRouter,
@@ -15,8 +18,10 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
+from qdrant_client.http.exceptions import ApiException
 
 from app.config import Settings, get_settings
+from app.dependencies import check_collection_binding, check_upload_fields
 from app.errors import TranslationError
 from app.schemas.projects import CollectionListResponse, CollectionSummary
 from app.schemas.rag import (
@@ -48,7 +53,10 @@ from app.services.project_service import (
     get_project_resource_manager,
 )
 from app.services.rag_library_service import (
+    RAGLibraryConflict,
     RAGLibraryError,
+    RAGLibraryNotFound,
+    default_global_library,
     get_rag_library_registry,
     resolve_collections,
 )
@@ -87,14 +95,11 @@ async def _run_import_job(
     entries: list[CorpusEntry],
     svc: RAGService,
     store: ImportJobStore,
-    library=None,
-    registry=None,
 ) -> None:
     """后台执行入库并逐批推进 job 进度；任何异常都必须落到终态。"""
     job.status = "running"
     job.started_at = utc_now()
     job.touch()
-    store.save(job)
 
     def _progress(done: int, total: int) -> None:
         job.done = min(done, total)
@@ -102,6 +107,7 @@ async def _run_import_job(
         store.save(job)
 
     try:
+        store.save(job)
         indexed = await svc.index(
             entries,
             collection=job.collection,
@@ -109,26 +115,27 @@ async def _run_import_job(
             target_lang=job.target_lang,
             progress_cb=_progress,
         )
-        job.done = max(job.done, min(indexed, job.total))
-        job.finish("succeeded")
+        job.done = min(indexed, job.total)
+        if indexed != job.total:
+            job.finish("failed", error={"code": "incomplete_index", "message": f"入库数量不符 {indexed}/{job.total}"})
+        else:
+            job.finish("succeeded")
     except asyncio.CancelledError:
         job.finish(
             "canceled",
             error={"code": "import_canceled", "message": "入库任务已取消"},
         )
         raise
-    except TranslationError as exc:
+    except TranslationError:
         job.finish(
             "failed",
-            error={"code": "embedding_failed", "message": str(exc)[:500]},
+            error={"code": "embedding_failed", "message": "[ERROR: AI_FAIL] 向量生成或入库失败，请检查模型配置"},
         )
-    except Exception as exc:  # noqa: BLE001 - 后台任务必须落终态，否则页面永远转圈
-        logger.exception("RAG 异步入库失败: job=%s", job.job_id)
-        job.finish(
-            "failed",
-            error={"code": "import_failed", "message": str(exc)[:500]},
-        )
+    except (ApiException, RuntimeError, ValueError, OSError, TypeError) as exc:
+        logger.error("RAG 异步入库失败: job=%s type=%s", job.job_id, type(exc).__name__)
     finally:
+        if job.status == "running":
+            job.finish("failed", error={"code": "import_failed", "message": "入库失败，请检查服务状态后重试"})
         store.save(job)
         logger.info(
             "RAG 异步入库结束: job=%s status=%s done=%d/%d collection=%s",
@@ -140,10 +147,40 @@ async def _run_import_job(
         )
 
 
-def _spawn_import_job(job: ImportJob, **kwargs) -> None:
-    task = asyncio.create_task(_run_import_job(job, **kwargs))
+def _spawn_import_job(
+    job: ImportJob, *, entries: list[CorpusEntry], svc: RAGService, store: ImportJobStore,
+) -> None:
+    def collect(task: asyncio.Task) -> None:
+        _background_imports.discard(task)
+        # 调度后、协程第一次执行前取消时，协程自身的 finally 不会运行。
+        if task.cancelled():
+            if job.status == "queued":
+                job.finish("canceled", error={"code": "import_canceled", "message": "入库任务已取消"})
+                store.save(job)
+        elif (exc := task.exception()) is not None:
+            logger.error("入库任务异常结束: job=%s type=%s", job.job_id, type(exc).__name__)
+
+    task = asyncio.create_task(_run_import_job(job, entries=entries, svc=svc, store=store))
     _background_imports.add(task)
-    task.add_done_callback(_background_imports.discard)
+    task.add_done_callback(collect)
+
+
+async def stop_background_imports() -> None:
+    """Finish per-job cancellation and release writers before provider clients close."""
+    loop = asyncio.get_running_loop()
+    tasks = [task for task in _background_imports if task.get_loop() is loop]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@contextmanager
+def _sync_import(store: ImportJobStore, collection: str) -> Iterator[None]:
+    with store.try_claim(collection) as acquired:
+        if not acquired or store.active_for_collection(collection) is not None:
+            _raise_import_in_progress(store, collection)
+        yield
 
 
 def _raise_import_in_progress(store: ImportJobStore, collection: str) -> None:
@@ -194,36 +231,49 @@ async def _read_corpus_upload(
     return filename, [CorpusEntry(**row) for row in parsed]
 
 
+async def _library_stats(svc: RAGService) -> dict[str, dict] | None:
+    """A metrics failure after a completed mutation must not trigger a second upload."""
+    try:
+        return {item["name"]: item for item in await svc.list_collections()}
+    except (ApiException, TranslationError, OSError, ValueError, RuntimeError) as exc:
+        logger.warning("语料库统计暂不可用 type=%s", type(exc).__name__)
+        return None
+
+
 async def _library_list_response(svc: RAGService) -> RAGLibraryListResponse:
     """构建 RAG 库列表响应；改名/停用/删除后复用同一份投影逻辑。"""
 
     registry = get_rag_library_registry()
+    collections = await _library_stats(svc)
     try:
-        collections = {item["name"]: item for item in await svc.list_collections()}
         libraries = registry.list()
     except RAGLibraryError as exc:
         raise HTTPException(status_code=500, detail={"code": "rag_library_registry_invalid", "message": str(exc)}) from exc
     summaries = []
     for library in libraries:
-        collection = collections.get(library.collection, {})
+        collection = (collections or {}).get(library.collection, {})
         summaries.append(RAGLibrarySummary(
             **library.__dict__, display_name=library.display_name,
             points_count=collection.get("points_count", 0),
-            status=collection.get("status", "missing"), compatible=collection.get("compatible", False),
+            status=collection.get("status", "unknown" if collections is None else "missing"),
+            compatible=collection.get("compatible", False),
         ))
     globals_ = sorted(
         (item for item in summaries if item.scope == "global"),
         key=lambda item: item.display_name.casefold(),
     )
+    default = default_global_library(libraries)
     return RAGLibraryListResponse(
-        global_library=globals_[0] if globals_ else None,
+        global_library=next((item for item in globals_ if default and item.id == default.id), None),
         global_libraries=globals_,
         special_libraries=sorted((item for item in summaries if item.scope == "special"), key=lambda item: item.name.casefold()),
     )
 
 
 @router.get("/libraries", response_model=RAGLibraryListResponse, summary="列出全局与专项 RAG 库")
-async def list_libraries(svc: RAGService = Depends(get_rag_service)) -> RAGLibraryListResponse:
+async def list_libraries(
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+) -> RAGLibraryListResponse:
     return await _library_list_response(svc)
 
 
@@ -235,7 +285,7 @@ async def list_libraries(svc: RAGService = Depends(get_rag_service)) -> RAGLibra
 async def update_rag_library(
     library_id: str,
     request: RAGLibraryUpdateRequest,
-    svc: RAGService = Depends(get_rag_service),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
 ) -> RAGLibraryListResponse:
     registry = get_rag_library_registry()
     try:
@@ -246,11 +296,12 @@ async def update_rag_library(
             # alias 显式传 null 才是「恢复默认名」；字段缺席是「不改名」。
             clear_alias="alias" in request.model_fields_set and request.alias is None,
         )
+    except RAGLibraryNotFound as exc:
+        raise HTTPException(404, detail={"code": "rag_library_not_found", "message": str(exc)}) from exc
+    except RAGLibraryConflict as exc:
+        raise HTTPException(409, detail={"code": "rag_library_conflict", "message": str(exc)}) from exc
     except RAGLibraryError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "rag_library_not_found", "message": str(exc)},
-        ) from exc
+        raise HTTPException(500, detail={"code": "rag_library_registry_invalid", "message": str(exc)}) from exc
     return await _library_list_response(svc)
 
 
@@ -261,39 +312,87 @@ async def update_rag_library(
 )
 async def delete_rag_library(
     library_id: str,
-    svc: RAGService = Depends(get_rag_service),
-    resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> RAGLibraryListResponse:
     registry = get_rag_library_registry()
     library = next((item for item in registry.list() if item.id == library_id), None)
     if library is None:
         raise HTTPException(404, detail={"code": "rag_library_not_found", "message": "RAG 库不存在"})
-    if get_import_job_store().active_for_collection(library.collection):
-        raise HTTPException(409, detail={"code": "rag_library_importing", "message": "此语料库正在导入，请等待导入完成后再删除"})
-    # Delete vectors first; a storage failure must leave the library discoverable
-    # so the user can retry. Newly uploaded libraries own rag_<id>, including
-    # global ones. Adopted legacy global collections retain their source data.
-    if library.scope == "special" or library.collection == f"rag_{library.id}":
-        await svc.delete_collection(library.collection)
-    for project_id, profile in resources.registry.list():
-        if profile.rag_library_ids is not None and library_id in profile.rag_library_ids:
-            resources.registry.update_rag_library_ids(project_id, [item for item in profile.rag_library_ids if item != library_id])
-        elif profile.rag_library_ids is None and profile.qdrant_collection == library.collection:
-            resources.registry.update_rag_library_ids(project_id, [])
-    try:
-        library = registry.delete(library_id)
-    except RAGLibraryError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "rag_library_not_found", "message": str(exc)},
-        ) from exc
+    store = get_import_job_store()
+    with (
+        store.try_claim(library.id, namespace="library-links") as can_unlink,
+        store.try_claim(library.collection) as acquired,
+    ):
+        if not can_unlink or not acquired or store.active_for_collection(library.collection) is not None:
+            raise HTTPException(409, detail={"code": "rag_library_importing", "message": "此语料库正在导入，请等待导入完成后再删除"})
+        # Delete vectors first; a storage failure must leave the library discoverable
+        # so the user can retry. Newly uploaded libraries own rag_<id>, including
+        # global ones. Adopted legacy global collections retain their source data.
+        if library.scope == "special" or library.collection == f"rag_{library.id}":
+            await svc.delete_collection(library.collection)
+        for project_id, profile in resources.registry.list():
+            if profile.rag_library_ids is not None and library_id in profile.rag_library_ids:
+                resources.registry.update_rag_library_ids(project_id, [item for item in profile.rag_library_ids if item != library_id])
+            elif profile.rag_library_ids is None and profile.qdrant_collection == library.collection:
+                resources.registry.update_rag_library_ids(project_id, [])
+        try:
+            library = registry.delete(library_id)
+        except RAGLibraryError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "rag_library_not_found", "message": str(exc)},
+            ) from exc
     return await _library_list_response(svc)
 
 
-@router.post("/libraries/upload", response_model=RAGLibraryUploadResponse, summary="创建或追加全局/专项 RAG 库")
+@contextmanager
+def _project_upload(
+    store: ImportJobStore, projects: ProjectResourceManager | None, project_id: str | None,
+    source_lang: str | None, target_lang: str | None,
+) -> Iterator[tuple[str | None, str, str, str | None]]:
+    """Resolve the binding under a project lease, including before a new library has an id."""
+    if not project_id:
+        try:
+            src, dst = resolve_optional_language_pair(source_lang, target_lang)
+        except LanguageContractError as exc:
+            raise HTTPException(400, detail=exc.to_detail()) from exc
+        yield None, src or "zh", dst or "en", None
+        return
+
+    resources = projects or get_project_resource_manager()
+    try:
+        owner = resources.registry.canonical_project_id(project_id)
+    except ProjectProfileError as exc:
+        raise HTTPException(404, detail="项目不存在") from exc
+    with store.try_claim(owner, namespace="project-resources", shared=True) as acquired:
+        if not acquired:
+            raise HTTPException(409, detail={"code": "project_busy", "message": "项目正在删除，请刷新后重试"})
+        try:
+            profile = resources.profile(owner)
+            src, dst = resolve_project_language_pair(
+                project_source_lang=profile.source_lang, project_target_lang=profile.target_lang,
+                project_target_langs=profile.target_langs, source_lang=source_lang, target_lang=target_lang,
+            )
+        except LanguageContractError as exc:
+            raise HTTPException(409, detail=exc.to_detail()) from exc
+        except ProjectProfileError as exc:
+            raise HTTPException(404, detail="项目不存在") from exc
+        yield owner, src, dst, profile.qdrant_collection
+
+
+@router.post(
+    "/libraries/upload",
+    dependencies=[Depends(check_upload_fields)],
+    response_model=RAGLibraryUploadResponse,
+    summary="创建或追加全局/专项 RAG 库",
+)
 async def upload_library(
-    scope: Literal["global", "special"] = Form(...),
-    name: str = Form(..., min_length=1, max_length=100),
+    scope: Annotated[Literal['global', 'special'], Form()],
+    name: Annotated[str, Form(min_length=1, max_length=100)],
+    file: Annotated[UploadFile, File()],
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
     project_id: str | None = Form(None),
     source_lang: str | None = Form(None, description="源语言代码"),
     target_lang: str | None = Form(None, description="目标语言代码"),
@@ -301,108 +400,110 @@ async def upload_library(
         "auto",
         description="入库方式：sync 同步等待、async 立即返回 job_id、auto 按行数阈值决定",
     ),
-    file: UploadFile = File(...),
-    svc: RAGService = Depends(get_rag_service),
-    settings: Settings = Depends(get_settings),
+    projects: Annotated[ProjectResourceManager | None, Depends(get_project_resource_manager)] = None,
 ) -> RAGLibraryUploadResponse:
-    try:
-        resolved_source_lang, resolved_target_lang = resolve_optional_language_pair(
-            source_lang,
-            target_lang,
-        )
-    except LanguageContractError as exc:
-        raise HTTPException(status_code=400, detail=exc.to_detail()) from exc
-    if resolved_source_lang is None and resolved_target_lang is None:
-        resolved_source_lang, resolved_target_lang = "zh", "en"
-    filename, entries = await _read_corpus_upload(
-        file,
-        settings,
-        source_lang=resolved_source_lang,
-        target_lang=resolved_target_lang,
-    )
-    registry = get_rag_library_registry()
-    try:
-        library, _ = registry.prepare(scope, name, owner_project_id=project_id)
-    except RAGLibraryError as exc:
-        raise HTTPException(status_code=400, detail={"code": "rag_library_invalid", "message": str(exc)}) from exc
-
     store = get_import_job_store()
-    if _resolve_import_mode(mode, total=len(entries), settings=settings) == "async":
-        job = store.create_if_idle(
-            collection=library.collection,
-            scope=scope,
-            project_id=project_id,
-            library_name=library.name,
-            filename=filename,
+    with _project_upload(store, projects, project_id, source_lang, target_lang) as binding:
+        project_id, resolved_source_lang, resolved_target_lang, _ = binding
+        filename, entries = await _read_corpus_upload(
+            file,
+            settings,
             source_lang=resolved_source_lang,
             target_lang=resolved_target_lang,
-            total=len(entries),
-            batch_size=settings.rag_ingest_batch_size,
-            concurrency=settings.rag_ingest_concurrency,
         )
-        if job is None:
-            _raise_import_in_progress(store, library.collection)
-        # Register immediately so the frontend can subscribe while indexing.
-        try:
-            registry.save(library)
-        except (OSError, RAGLibraryError):
-            job.finish("failed", error={"code": "library_save_failed", "message": "语料库登记失败，请重试"})
-            store.save(job)
-            raise
-        _spawn_import_job(
-            job,
-            entries=entries,
-            svc=svc,
-            store=store,
-            library=library,
-            registry=registry,
-        )
-        summary = RAGLibrarySummary(
-            **library.__dict__, points_count=0, status="indexing", compatible=True
-        )
-        body = RAGLibraryUploadResponse(
-            library=summary,
-            total=len(entries),
-            indexed=0,
-            message=f"已提交入库任务，filename={filename}",
-            job_id=job.job_id,
-            status=job.status,
-        )
-        logger.info(
-            "RAG 语料库异步入库已提交: job=%s collection=%s total=%d",
-            job.job_id,
-            library.collection,
-            len(entries),
-        )
-        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body.model_dump())
+        key = f"{scope}:{project_id or ''}:{' '.join(name.split()).casefold()}"
+        with store.try_claim(key, namespace="library-name") as claimed:
+            if not claimed:
+                raise HTTPException(409, detail={"code": "import_in_progress", "message": "同名语料库正在导入"})
+            registry = get_rag_library_registry()
+            try:
+                library, _ = registry.prepare(scope, name, owner_project_id=project_id)
+            except RAGLibraryError as exc:
+                raise HTTPException(status_code=400, detail={"code": "rag_library_invalid", "message": str(exc)}) from exc
 
-    try:
-        indexed = await svc.index(
-            entries,
-            collection=library.collection,
-            source_lang=resolved_source_lang,
-            target_lang=resolved_target_lang,
-        )
-        registry.save(library)
-        collection = next((item for item in await svc.list_collections() if item["name"] == library.collection), {})
-    except RAGLibraryError as exc:
-        raise HTTPException(status_code=400, detail={"code": "rag_library_invalid", "message": str(exc)}) from exc
-    except TranslationError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    summary = RAGLibrarySummary(
-        **library.__dict__, points_count=collection.get("points_count", indexed),
-        status=collection.get("status", "green"), compatible=collection.get("compatible", True),
-    )
-    return RAGLibraryUploadResponse(library=summary, total=len(entries), indexed=indexed, message=f"语料入库成功，filename={filename}")
+            if _resolve_import_mode(mode, total=len(entries), settings=settings) == "async":
+                job = store.create_if_idle(
+                    collection=library.collection,
+                    scope=scope,
+                    project_id=project_id,
+                    library_name=library.name,
+                    filename=filename,
+                    source_lang=resolved_source_lang,
+                    target_lang=resolved_target_lang,
+                    total=len(entries),
+                    batch_size=settings.rag_ingest_batch_size,
+                    concurrency=settings.rag_ingest_concurrency,
+                )
+                if job is None:
+                    _raise_import_in_progress(store, library.collection)
+                # Register immediately so the frontend can subscribe while indexing.
+                try:
+                    library = registry.save(library)
+                except (OSError, RAGLibraryError):
+                    job.finish("failed", error={"code": "library_save_failed", "message": "语料库登记失败，请重试"})
+                    store.save(job)
+                    raise
+                _spawn_import_job(
+                    job,
+                    entries=entries,
+                    svc=svc,
+                    store=store,
+                )
+                summary = RAGLibrarySummary(
+                    **library.__dict__, points_count=0, status="indexing", compatible=True
+                )
+                body = RAGLibraryUploadResponse(
+                    library=summary,
+                    total=len(entries),
+                    indexed=0,
+                    message=f"已提交入库任务，filename={filename}",
+                    job_id=job.job_id,
+                    status=job.status,
+                )
+                logger.info(
+                    "RAG 语料库异步入库已提交: job=%s collection=%s total=%d",
+                    job.job_id,
+                    library.collection,
+                    len(entries),
+                )
+                return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body.model_dump())
+
+            try:
+                with _sync_import(store, library.collection):
+                    indexed = await svc.index(
+                        entries,
+                        collection=library.collection,
+                        source_lang=resolved_source_lang,
+                        target_lang=resolved_target_lang,
+                    )
+                    if indexed != len(entries):
+                        raise TranslationError(f"入库数量不符 {indexed}/{len(entries)}")
+                    library = registry.save(library)
+                    stats = await _library_stats(svc)
+                    collection = (stats or {}).get(library.collection, {})
+            except RAGLibraryError as exc:
+                raise HTTPException(status_code=400, detail={"code": "rag_library_invalid", "message": str(exc)}) from exc
+            except TranslationError as exc:
+                raise HTTPException(status_code=500, detail="语料入库失败，请检查向量服务") from exc
+            summary = RAGLibrarySummary(
+                **library.__dict__, points_count=collection.get("points_count", indexed),
+                status=collection.get("status", "unknown" if stats is None else "green"),
+                compatible=collection.get("compatible", stats is not None),
+            )
+            return RAGLibraryUploadResponse(library=summary, total=len(entries), indexed=indexed, message=f"语料入库成功，filename={filename}")
 
 
 @router.post(
     "/corpus/upload",
+    dependencies=[Depends(check_upload_fields)],
     response_model=CorpusUploadResponse,
     summary="上传 RAG 双语语料",
 )
 async def upload_corpus(
-    file: UploadFile = File(..., description="双语语料文件 .xlsx/.xls/.csv/.json/.tmx"),
+    file: Annotated[UploadFile, File(description="双语语料文件 .xlsx/.xls/.csv/.json/.tmx")],
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    projects: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
+    settings: Annotated[Settings, Depends(get_settings)],
     collection: str | None = Form(None, description="目标 Qdrant collection 名，不填则用默认值；不存在时自动创建"),
     project_id: str | None = Form(None, description="项目 ID；提供后使用项目绑定的 collection"),
     source_lang: str | None = Form(None, description="源语言代码"),
@@ -411,133 +512,78 @@ async def upload_corpus(
         "auto",
         description="入库方式：sync 同步等待、async 立即返回 job_id、auto 按行数阈值决定",
     ),
-    svc: RAGService = Depends(get_rag_service),
-    projects: ProjectResourceManager = Depends(get_project_resource_manager),
-    settings: Settings = Depends(get_settings),
 ) -> CorpusUploadResponse:
-    filename = file.filename or "uploaded"
-    suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
-    if suffix not in _ALLOWED_SUFFIX:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"不支持的语料格式: {suffix or '<无扩展名>'}（仅支持 .xlsx/.xls/.csv/.json/.tmx）",
-        )
-
-    if project_id:
-        if collection is not None:
-            raise HTTPException(status_code=400, detail="project_id 与 collection 不可同时提供")
-        try:
-            profile = projects.profile(project_id)
-            collection = profile.qdrant_collection
-            resolved_source_lang, resolved_target_lang = resolve_project_language_pair(
-                project_source_lang=profile.source_lang,
-                project_target_lang=profile.target_lang,
-                project_target_langs=profile.target_langs,
-                source_lang=source_lang,
-                target_lang=target_lang,
-            )
-        except LanguageContractError as exc:
-            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
-        except ProjectProfileError as exc:
-            raise HTTPException(status_code=404, detail="项目不存在") from exc
-        if not collection:
-            raise HTTPException(status_code=400, detail="项目未绑定 Qdrant collection")
-    else:
-        try:
-            resolved_source_lang, resolved_target_lang = resolve_optional_language_pair(
-                source_lang,
-                target_lang,
-            )
-        except LanguageContractError as exc:
-            raise HTTPException(status_code=400, detail=exc.to_detail()) from exc
-
-    # Match the standalone translation defaults for old unscoped clients.
-    if resolved_source_lang is None and resolved_target_lang is None:
-        resolved_source_lang, resolved_target_lang = "zh", "en"
-
-    try:
-        content = await file.read(settings.upload_max_bytes + 1)
-    finally:
-        await file.close()
-    if len(content) > settings.upload_max_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail={"code": "upload_too_large", "message": f"文件不得超过 {settings.upload_max_bytes / 1_000_000:g} MB"},
-        )
-
-    try:
-        parsed = parse_corpus_bytes(
-            content,
-            filename,
-            source_lang=resolved_source_lang,
-            target_lang=resolved_target_lang,
-        )
-    except CorpusParseError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if not parsed:
-        raise HTTPException(status_code=400, detail="语料为空或全部行无效")
-    if len(parsed) > settings.upload_max_rows:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail={"code": "upload_too_many_rows", "message": "RAG 条目超过安全上限"},
-        )
-
-    entries = [CorpusEntry(**row) for row in parsed]
+    if project_id and collection is not None:
+        raise HTTPException(status_code=400, detail="project_id 与 collection 不可同时提供")
     store = get_import_job_store()
-    target_collection = collection or svc.collection
-    if _resolve_import_mode(mode, total=len(entries), settings=settings) == "async":
-        job = store.create_if_idle(
-            collection=target_collection,
-            project_id=project_id,
-            filename=filename,
-            source_lang=resolved_source_lang,
-            target_lang=resolved_target_lang,
-            total=len(entries),
-            batch_size=settings.rag_ingest_batch_size,
-            concurrency=settings.rag_ingest_concurrency,
+    with _project_upload(store, projects, project_id, source_lang, target_lang) as binding:
+        project_id, resolved_source_lang, resolved_target_lang, project_collection = binding
+        if project_id:
+            if not project_collection:
+                raise HTTPException(status_code=400, detail="项目未绑定 Qdrant collection")
+            collection = project_collection
+        filename, entries = await _read_corpus_upload(
+            file, settings, source_lang=resolved_source_lang, target_lang=resolved_target_lang,
         )
-        if job is None:
-            _raise_import_in_progress(store, target_collection)
-        _spawn_import_job(job, entries=entries, svc=svc, store=store)
+        target_collection = collection or svc.collection
+        validate = partial(check_collection_binding, get_rag_library_registry())
+        if _resolve_import_mode(mode, total=len(entries), settings=settings) == "async":
+            job = store.create_if_idle(
+                collection=target_collection,
+                validate_collection=validate,
+                project_id=project_id,
+                filename=filename,
+                source_lang=resolved_source_lang,
+                target_lang=resolved_target_lang,
+                total=len(entries),
+                batch_size=settings.rag_ingest_batch_size,
+                concurrency=settings.rag_ingest_concurrency,
+            )
+            if job is None:
+                _raise_import_in_progress(store, target_collection)
+            _spawn_import_job(job, entries=entries, svc=svc, store=store)
+            logger.info(
+                "RAG 语料异步入库已提交: job=%s collection=%s total=%d",
+                job.job_id,
+                target_collection,
+                len(entries),
+            )
+            body = CorpusUploadResponse(
+                collection=target_collection,
+                total=len(entries),
+                indexed=0,
+                message=f"已提交入库任务，filename={filename}",
+                job_id=job.job_id,
+                status=job.status,
+            )
+            return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body.model_dump())
+
+        try:
+            with _sync_import(store, target_collection):
+                validate(target_collection)
+                indexed = await svc.index(
+                    entries,
+                    collection=collection,
+                    source_lang=resolved_source_lang,
+                    target_lang=resolved_target_lang,
+                )
+        except TranslationError as exc:
+            raise HTTPException(status_code=500, detail="语料入库失败，请检查向量服务") from exc
+
+        if indexed != len(entries):
+            raise HTTPException(status_code=500, detail=f"入库数量不符 {indexed}/{len(entries)}")
         logger.info(
-            "RAG 语料异步入库已提交: job=%s collection=%s total=%d",
-            job.job_id,
-            target_collection,
+            "RAG 语料上传完成: filename=%s parsed=%d indexed=%d",
+            filename,
             len(entries),
+            indexed,
         )
-        body = CorpusUploadResponse(
+        return CorpusUploadResponse(
             collection=target_collection,
             total=len(entries),
-            indexed=0,
-            message=f"已提交入库任务，filename={filename}",
-            job_id=job.job_id,
-            status=job.status,
+            indexed=indexed,
+            message=f"语料入库成功，filename={filename}",
         )
-        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body.model_dump())
-
-    try:
-        indexed = await svc.index(
-            entries,
-            collection=collection,
-            source_lang=resolved_source_lang,
-            target_lang=resolved_target_lang,
-        )
-    except TranslationError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    logger.info(
-        "RAG 语料上传完成: filename=%s parsed=%d indexed=%d",
-        filename,
-        len(parsed),
-        indexed,
-    )
-    return CorpusUploadResponse(
-        collection=target_collection,
-        total=len(parsed),
-        indexed=indexed,
-        message=f"语料入库成功，filename={filename}",
-    )
 
 
 @router.get(
@@ -585,8 +631,8 @@ async def list_import_jobs(
     summary="列出 Qdrant collections",
 )
 async def list_collections(
-    svc: RAGService = Depends(get_rag_service),
-    projects: ProjectResourceManager = Depends(get_project_resource_manager),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    projects: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> CollectionListResponse:
     bindings: dict[str, list[str]] = {}
     for project_id, profile in projects.registry.list():
@@ -617,9 +663,9 @@ async def list_collections(
 )
 async def search(
     req: RAGSearchRequest,
-    svc: RAGService = Depends(get_rag_service),
-    settings: Settings = Depends(get_settings),
-    projects: ProjectResourceManager = Depends(get_project_resource_manager),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    projects: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> RAGSearchResponse:
     collection = req.collection
     library = None
@@ -673,11 +719,12 @@ async def search(
         project_collections = resolve_collections(
             profile.rag_library_ids,
             profile.qdrant_collection,
+            registry=get_rag_library_registry(),
         )
         # 只有「从没设置过（None）且项目自己也没有 collection」才是真的没得查。
         # 显式清空勾选（[]）是合法语义——用户就是不要 RAG 参考，让它按空结果返回，
         # 不该当成配置错误；勾了的库全被停用时同理。
-        if not project_collections and profile.rag_library_ids is None:
+        if not project_collections and profile.rag_library_ids is None and not profile.qdrant_collection:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -705,14 +752,21 @@ async def search(
         except LanguageContractError as exc:
             raise HTTPException(status_code=400, detail=exc.to_detail()) from exc
 
+    top_k = req.top_k if "top_k" in req.model_fields_set else settings.rag_top_k
+    if project_collections is None:
+        chosen = collection or getattr(svc, "collection", None)
+        if chosen and not resolve_collections(None, chosen, registry=get_rag_library_registry()):
+            project_collections = []
     try:
-        if project_collections is not None:
+        if project_collections == []:
+            results = []
+        elif project_collections is not None:
             # 多库检索：逐库并发查再按分数合并取 Top-K，空列表直接得空结果。
             results = await svc.search_collections(
                 req.query,
                 project_collections,
                 threshold=req.threshold,
-                top_k=req.top_k,
+                top_k=top_k,
                 source_lang=resolved_source_lang,
                 target_lang=resolved_target_lang,
             )
@@ -720,7 +774,7 @@ async def search(
             results = await svc.search(
                 req.query,
                 threshold=req.threshold,
-                top_k=req.top_k,
+                top_k=top_k,
                 collection=collection,
                 source_lang=resolved_source_lang,
                 target_lang=resolved_target_lang,

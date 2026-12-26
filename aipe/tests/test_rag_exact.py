@@ -155,3 +155,74 @@ def test_regular_search_does_not_require_payload_index_write_access():
 
     assert asyncio.run(svc.search("query")) == []
     assert client.payload_index_calls == []
+
+
+def test_exact_lookup_skips_malformed_and_disabled_payloads_but_keeps_context():
+    rows = [
+        {"source": "灯", "target": value}
+        for value in (None, True, " ", 4, ["bad"], {"en": "bad"})
+    ]
+    rows.extend([
+        {"source": "灯", "target": "Outdated", "disabled": True},
+        {"source": "灯", "target": "Light", "context": "技能"},
+    ])
+    client = _FakeExactClient({None: ([SimpleNamespace(payload=p) for p in rows], None)})
+    svc = _ClientBackedRAGService(client, _NoEmbedLLM())
+    hits = asyncio.run(svc.find_exact_source_matches("灯", top_k=20))
+    assert [(hit.target, hit.context) for hit in hits] == [("Light", "技能")]
+
+
+def test_exact_lookup_has_a_per_library_deadline():
+    import pytest
+
+    from app.errors import TranslationError
+
+    class SlowLibrary(_FakeExactClient):
+        async def scroll(self, **kwargs):
+            if kwargs["collection_name"] == "slow":
+                await asyncio.sleep(0.15)
+            return await super().scroll(**kwargs)
+
+    async def run():
+        client = SlowLibrary({None: ([_point("甲", "A", "Done")], None)})
+        svc = _ClientBackedRAGService(client, _NoEmbedLLM())
+        svc.settings = svc.settings.model_copy(update={"rag_search_timeout": 0.02})
+        with pytest.raises(TranslationError, match="超时"):
+            await svc.find_exact_source_matches("甲", collection="slow")
+        with pytest.raises(TranslationError, match="暂时不可用"):
+            await svc.find_exact_source_matches("甲", collection="slow")
+        assert (await svc.find_exact_source_matches("甲", collection="healthy"))[0].target == "A"
+
+    asyncio.run(run())
+
+
+def test_readonly_exact_lookup_can_scroll_without_payload_index_permissions():
+    class ReadOnly(_FakeExactClient):
+        async def create_payload_index(self, **kwargs):
+            raise PermissionError("no writes")
+
+    svc = _ClientBackedRAGService(ReadOnly({None: ([_point("甲", "A", "Done")], None)}), _NoEmbedLLM())
+    assert asyncio.run(svc.find_exact_source_matches("甲"))[0].target == "A"
+
+
+def test_repeated_page_token_is_rejected_even_for_multi_page_cycles():
+    import pytest
+
+    from app.errors import TranslationError
+    class Cycle(_FakeExactClient):
+        async def scroll(self, **kwargs):
+            self.scroll_calls.append(kwargs)
+            if len(self.scroll_calls) > 3:
+                raise AssertionError("cursor reused")
+            return [], [7, 8, 7][len(self.scroll_calls) - 1]
+
+    async def run():
+        for operation in ["exact", "knowledge"]:
+            svc = _ClientBackedRAGService(Cycle({}), _NoEmbedLLM())
+            with pytest.raises(TranslationError):
+                if operation == "exact":
+                    await svc.find_exact_source_matches("月")
+                else:
+                    await svc.read_knowledge_file_points("docs", file_id="manual")
+
+    asyncio.run(run())

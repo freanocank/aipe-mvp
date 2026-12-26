@@ -114,7 +114,7 @@ def test_process_completes_all(tmp_path):
     assert resp.total == 5
     assert resp.completed == 5
     assert [r.source for r in resp.results] == texts
-    assert all(r.translation == s.upper() for r, s in zip(resp.results, texts))
+    assert all(r.translation == s.upper() for r, s in zip(resp.results, texts, strict=True))
 
 
 def test_process_resume_from_progress_file(tmp_path):
@@ -818,3 +818,247 @@ async def test_legacy_resume_checks_saved_sources_when_metadata_is_missing(tmp_p
     with pytest.raises(ValueError, match="sources"):
         await proc.process(["a", "c"], "legacy", enable_cluster=False)
     assert [r.source for r in proc.get_task_status("legacy").results] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_large_batch_scheduling_only_owns_the_configured_number_of_workers(tmp_path, monkeypatch):
+    created = 0
+    original = asyncio.create_task
+
+    def counted(coro, **kwargs):
+        nonlocal created
+        created += 1
+        return original(coro, **kwargs)
+
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path, batch_size=1, max_concurrent=3))
+    monkeypatch.setattr(asyncio, "create_task", counted)
+    rows = [f"utterance {i}" for i in range(80)]
+    response = await proc.process(rows, "workers", enable_cluster=False)
+    assert [row.source for row in response.results] == rows
+    assert created <= 3
+
+
+@pytest.mark.asyncio
+async def test_progress_write_cost_does_not_grow_quadratically(tmp_path, monkeypatch):
+    from app.utils.progress_tracker import ProgressTracker
+
+    snapshots = []
+    original = ProgressTracker._atomic_write
+
+    def count_snapshot(self, state):
+        snapshots.append(len(state["results_by_batch"]))
+        original(self, state)
+
+    monkeypatch.setattr(ProgressTracker, "_atomic_write", count_snapshot)
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path, batch_size=1))
+    rows = [f"line {i}" for i in range(70)]
+    response = await proc.process(rows, "snapshots", enable_cluster=False)
+    assert proc.get_task_status("snapshots").results == response.results
+    assert sum(snapshots) <= 2 * len(rows)
+    assert len(snapshots) <= 4
+    assert not list(tmp_path.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_running_snapshot_survives_cancellation_and_torn_last_write(tmp_path):
+    import json
+    import shutil
+
+    from app.utils.progress_tracker import ProgressConflictError, ProgressTracker
+
+    entered = asyncio.Event()
+    blocked = asyncio.Event()
+
+    class Pausing(FakePipeline):
+        async def translate_single(self, text, **options):
+            if text == "3":
+                entered.set()
+                await blocked.wait()
+            return await super().translate_single(text, **options)
+
+    live = tmp_path / "live"
+    copied = tmp_path / "crash"
+    proc = BatchProcessor(Pausing(), _settings(live, batch_size=1, max_concurrent=1))
+    rows = [str(i) for i in range(32)]
+    task = asyncio.create_task(proc.process(rows, "interrupted", enable_cluster=False))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert [row.source for row in proc.get_task_status("interrupted").results] == rows[:3]
+        shutil.copytree(live, copied)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not list(live.glob("*.jsonl"))
+    state = json.loads(ProgressTracker("interrupted", live).file_path.read_text())
+    assert state["completed_indices"] == [0, 1, 2]
+    journal, = copied.glob("*.jsonl")
+    good = journal.read_bytes()
+    journal.write_bytes(good + b'{"broken": }\n')
+    reader = ProgressTracker("interrupted", copied)
+    with pytest.raises(ProgressConflictError):
+        reader.load()
+    assert journal.read_bytes() == good + b'{"broken": }\n'
+    journal.write_bytes(good + b'{"source":"\xe6\x9c')
+    restarted = BatchProcessor(FakePipeline(), _settings(copied, batch_size=1))
+    assert restarted.get_task_status("interrupted").completed == 3
+    response = await restarted.process(rows, "interrupted", enable_cluster=False)
+    assert [row.source for row in response.results] == rows
+    assert sorted(restarted.pipeline.calls) == sorted(rows[3:])
+    assert not list(copied.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_mismatched_worker_sources_cannot_be_recorded_as_success(tmp_path):
+    class WrongOrder(FakePipeline):
+        async def translate_group(self, sources, **options):
+            return list(reversed(await super().translate_group(sources, **options)))
+
+        async def translate_single(self, text, **options):
+            return await super().translate_single("wrong", **options)
+
+    rows = ["任务【甲】领取", "任务【乙】领取", "离开"]
+    proc = BatchProcessor(WrongOrder(), _settings(tmp_path))
+    result = await proc.process(rows, "wrong_order")
+    assert [row.source for row in result.results] == rows
+    assert all(row.status == "error" for row in result.results)
+    assert proc.get_task_status("wrong_order").results == result.results
+
+
+@pytest.mark.asyncio
+async def test_status_and_export_cannot_use_crossed_results_from_disk(tmp_path):
+    from app.utils.progress_tracker import ProgressConflictError, ProgressTracker
+
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path))
+    await proc.process(["a", "b"], "crossed", enable_cluster=False)
+    tracker = ProgressTracker("crossed", tmp_path)
+    rows = tracker.load()["results_by_batch"]["0"]
+    await tracker.save_batch(0, list(reversed(rows)))
+    with pytest.raises(ProgressConflictError):
+        proc.get_task_status("crossed")
+    recovered = await proc.process(["a", "b"], "crossed", enable_cluster=False)
+    assert [r.translation for r in recovered.results] == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_peer_cannot_compact_or_write_an_active_tasks_journal(tmp_path):
+    from app.utils.progress_tracker import ProgressConflictError, ProgressTracker
+
+    first = ProgressTracker("held", tmp_path)
+    peer = ProgressTracker("held", tmp_path)
+    args = {"total": 2, "batch_size": 1, "total_batches": 2}
+    with first.claim():
+        await first.init(**args)
+        with pytest.raises(ProgressConflictError):
+            await peer.init(**args)
+        with pytest.raises(ProgressConflictError):
+            await peer.save_batch(0, [{"source": "a", "translation": "A", "status": "success"}])
+
+
+@pytest.mark.asyncio
+async def test_failed_final_checkpoint_preserves_all_completed_rows(tmp_path, monkeypatch):
+    from app.utils.progress_tracker import ProgressTracker
+
+    original = ProgressTracker._atomic_write
+
+    def fail_final(self, state):
+        if state["results_by_batch"] and "_journal" not in state:
+            raise OSError("full disk")
+        original(self, state)
+
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path, batch_size=1))
+    rows = ["first", "second", "third"]
+    with monkeypatch.context() as patch:
+        patch.setattr(ProgressTracker, "_atomic_write", fail_final)
+        with pytest.raises(OSError, match="full disk"):
+            await proc.process(rows, "disk_error", enable_cluster=False)
+    assert proc.get_task_status("disk_error").completed == 3
+    proc.pipeline.calls.clear()
+    result = await proc.process(rows, "disk_error", enable_cluster=False)
+    assert [r.source for r in result.results] == rows
+    assert not proc.pipeline.calls
+    assert not list(tmp_path.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["single", "group", "dialog"])
+async def test_unexpected_engine_exception_never_escapes_to_task_or_logs(tmp_path, caplog, path):
+    class Broken(FakePipelineWithDialog):
+        async def translate_single(self, *args, **kwargs):
+            raise RuntimeError("RAW_GATEWAY_PAYLOAD")
+
+        translate_group = translate_single
+        translate_dialog = translate_single
+
+    processor = BatchProcessor(Broken(), _settings(tmp_path))
+    dialog = path == "dialog"
+    response = await processor.process(
+        ["任务【甲】领取", "任务【乙】领取"], "redacted", enable_cluster=path == "group",
+        dialog_mode=dialog, dialog_ids=["D", "D"] if dialog else None,
+    )
+    assert all(row.status == "error" for row in response.results)
+    assert "RAW_GATEWAY_PAYLOAD" not in response.model_dump_json()
+    assert "RAW_GATEWAY_PAYLOAD" not in caplog.text
+    assert "RAW_GATEWAY_PAYLOAD" not in (tmp_path / "redacted.progress.json").read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_value", [" ", "Gold", "<b>Gold", "Gold <b><b></b>"])
+async def test_saved_success_must_be_valid_before_export_and_can_be_repaired(tmp_path, bad_value):
+    from app.utils.progress_tracker import ProgressConflictError, ProgressTracker
+    source = "<b>GOLD</b>"
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path))
+    await proc.process([source], "needs_repair")
+    tracker = ProgressTracker("needs_repair", tmp_path)
+    await tracker.save_batch(0, [{"source": source, "translation": bad_value, "status": "success"}])
+    with pytest.raises(ProgressConflictError):
+        proc.get_task_status("needs_repair")
+    proc.pipeline.translate_single = _valid_bold_translation
+    repaired = await proc.process([source], "needs_repair")
+    assert repaired.results[0].translation == source
+    assert proc.get_task_status("needs_repair").results == repaired.results
+
+
+async def _valid_bold_translation(text, **kwargs):
+    return TranslationResult(source=text, translation=text, status="success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_size", [0, -2, 501, True])
+async def test_direct_batch_size_rejected_before_job_is_created(tmp_path, bad_size):
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path))
+    with pytest.raises(ValueError):
+        await proc.process(["a", "b"], "invalid_bs", batch_size=bad_size, enable_cluster=False)
+    assert not proc.pipeline.calls
+    assert not list(tmp_path.glob("*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extra", "source", "translation"), [
+    ({}, "A", " "),
+    ({"units": [[0], [1]]}, "A{n}", "A"),
+    ({"sources": ["B", "A"]}, "B", "B"),
+    ({"context": {"protected_tokens": [[], ["@@"]]}}, "A@@", "A"),
+    ({"context": {"tag_rules": ["@@"]}}, "A@@", "A"),
+])
+async def test_legacy_status_checks_each_completed_row_at_its_original_index(tmp_path, extra, source, translation):
+    from app.utils.progress_tracker import ProgressConflictError, ProgressTracker
+
+    tracker = ProgressTracker("old_status", tmp_path)
+    await tracker.init(total=2, batch_size=1, total_batches=2, **extra)
+    await tracker.save_batch(1, [{"source": source, "translation": translation, "status": "success"}])
+    with pytest.raises(ProgressConflictError):
+        BatchProcessor(FakePipeline(), _settings(tmp_path)).get_task_status("old_status")
+
+
+@pytest.mark.asyncio
+async def test_legacy_status_expands_partial_duplicate_rows_without_units(tmp_path):
+    from app.utils.progress_tracker import ProgressTracker
+
+    tracker = ProgressTracker("old_dups", tmp_path)
+    await tracker.init(total=4, batch_size=1, total_batches=2,
+                       sources=["A", "B"], orig_to_unique=[1, 0, 1, 1])
+    await tracker.save_batch(1, [{"source": "B", "translation": "b", "status": "success"}])
+    status = BatchProcessor(FakePipeline(), _settings(tmp_path)).get_task_status("old_dups")
+    assert [row.source for row in status.results] == ["B", "B", "B"]
+    assert status.completed == 3 and status.progress_pct == 75

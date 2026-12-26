@@ -30,7 +30,7 @@ class FakeCompletions:
             message = _Message()
 
         class _Response:
-            choices = [_Choice()]
+            choices = (_Choice(),)
             usage = None
 
         return _Response()

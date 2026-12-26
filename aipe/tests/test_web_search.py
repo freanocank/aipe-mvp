@@ -9,10 +9,10 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
 from app.config import Settings
 from app.services.web_search_service import WebSearchService, _cache_key
-
 
 # ---------- 帮助函数 ----------
 
@@ -79,19 +79,19 @@ def _bocha_response_body() -> dict:
 
 
 def _settings(tmp_path, **overrides) -> Settings:
-    defaults = dict(
-        web_search_enabled=True,
-        bocha_api_key="sk-test",
-        bocha_endpoint="https://mock.bocha/v1/web-search",
-        bocha_count=8,
-        bocha_summary=True,
-        bocha_timeout=2.0,
-        bocha_max_retries=1,
-        web_search_max_snippets=3,
-        web_search_snippet_max_chars=50,
-        web_search_cache_dir=str(tmp_path / "cache"),
-        web_search_cache_enabled=True,
-    )
+    defaults = {
+        "web_search_enabled": True,
+        "bocha_api_key": "sk-test",
+        "bocha_endpoint": "https://mock.bocha/v1/web-search",
+        "bocha_count": 8,
+        "bocha_summary": True,
+        "bocha_timeout": 2.0,
+        "bocha_max_retries": 1,
+        "web_search_max_snippets": 3,
+        "web_search_snippet_max_chars": 50,
+        "web_search_cache_dir": str(tmp_path / "cache"),
+        "web_search_cache_enabled": True,
+    }
     defaults.update(overrides)
     return Settings(**defaults)
 
@@ -348,3 +348,127 @@ def test_empty_query_returns_empty(tmp_path):
     res = asyncio.run(svc.search("   "))
     assert res == []
     assert counter["n"] == 0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [0, 1])
+async def test_one_cancelled_search_does_not_abort_remaining_waiters(tmp_path, cancelled):
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url)
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json=_bocha_response_body())
+
+    service = _make_service(_settings(tmp_path), httpx.MockTransport(handler))
+    try:
+        tasks = [asyncio.create_task(service.search("same")) for _ in range(2)]
+        await asyncio.wait_for(entered.wait(), 2)
+        tasks[cancelled].cancel()
+        await asyncio.gather(tasks[cancelled], return_exceptions=True)
+        release.set()
+        survivor, = await asyncio.gather(tasks[1 - cancelled], return_exceptions=True)
+        assert isinstance(survivor, list) and len(survivor) == 2
+        assert tasks[cancelled].cancelled() and len(calls) == 1
+        assert not service._inflight
+    finally:
+        release.set()
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_last_cancelled_waiter_and_shutdown_release_searches(tmp_path):
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def handler(request):
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    service = _make_service(_settings(tmp_path), httpx.MockTransport(handler))
+    for close in [False, True]:
+        entered.clear()
+        stopped.clear()
+        task = asyncio.create_task(service.search("test"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if close:
+                await service.aclose()
+            else:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            assert stopped.is_set() and not service._inflight
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 408, 413, 422])
+async def test_bad_search_query_does_not_disable_other_requests(tmp_path, status):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        return httpx.Response(status) if len(calls) == 1 else httpx.Response(200, json=_bocha_response_body())
+
+    service = _make_service(_settings(tmp_path), httpx.MockTransport(handler))
+    try:
+        assert await service.search("bad input") == []
+        assert len(await service.search("good input")) == 2
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["null", "[]", "{}", '{"results":[],"version":42}',
+                                 '{"results":false}', '{"results":[],"results":[]}'])
+async def test_valid_json_with_invalid_cache_shape_is_a_cache_miss(tmp_path, bad):
+    service = _make_service(_settings(tmp_path), httpx.MockTransport(
+        lambda request: httpx.Response(200, json=_bocha_response_body())
+    ))
+    service._cache_path(_cache_key("check")).write_text(bad)
+    try:
+        assert len(await service.search("check")) == 2
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_web_cache_follows_snippet_length_and_provider_settings(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        return httpx.Response(200, json=_bocha_response_body())
+
+    for options, length in [
+        ({}, 50),
+        ({"web_search_snippet_max_chars": 6}, 6),
+        ({"web_search_snippet_max_chars": 6, "bocha_endpoint": "https://other.example/v1"}, 6),
+    ]:
+        service = _make_service(_settings(tmp_path, **options), httpx.MockTransport(handler))
+        try:
+            results = await service.search("hello")
+            assert len(results[0].snippet) == length
+            assert await service.search("HELLO") == results
+        finally:
+            await service.aclose()
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_bad_provider_text_is_not_published_or_cached(tmp_path):
+    body = _bocha_response_body()
+    body["data"]["webPages"]["value"][0]["name"] = "broken" + chr(0xD800)
+    service = _make_service(_settings(tmp_path), httpx.MockTransport(
+        lambda request: httpx.Response(200, content=json.dumps(body))
+    ))
+    try:
+        assert await service.search("broken") == []
+        assert not list((tmp_path / "cache").iterdir())
+    finally:
+        await service.aclose()

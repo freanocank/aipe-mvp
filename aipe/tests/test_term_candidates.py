@@ -89,3 +89,13 @@ def test_duplicate_count_still_reports_the_reconciliation_number():
 
     assert svc.duplicate_count == 1
     assert len(svc.to_entries()) == 1
+
+
+def test_case_variants_with_different_contexts_are_not_spelling_duplicates():
+    svc = _service(
+        {"source": "Ice", "target": "冰", "category": "元素"},
+        {"source": "ICE", "target": "艾斯", "category": "人名"},
+    )
+    matches = svc.find_matches("ice")
+    assert {item.target for item in matches} == {"艾斯", "冰"}
+    assert _format_term_section(matches).count("按当前语境选最合适的一个") == 1

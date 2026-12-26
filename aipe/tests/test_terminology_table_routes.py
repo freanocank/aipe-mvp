@@ -105,3 +105,71 @@ def test_delete_removes_only_the_named_table(monkeypatch, tmp_path):
 
         missing = client.delete(f"/api/v1/terminology/tables/误传?project_id={project_id}")
         assert missing.status_code == 404
+
+
+def test_named_table_target_accepts_normalized_language(monkeypatch, tmp_path):
+    _, project_id = _install(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/terminology/tables/upload",
+            params={"project_id": project_id, "alias": "Items", "target_lang": " EN "},
+            files={"file": ("terms.csv", "source,target\n月,Moon".encode())},
+        )
+        assert response.status_code == 200
+        assert response.json()["tables"][0]["alias"] == "Items"
+
+
+def test_every_accepted_nested_alias_can_be_removed_through_the_same_http_api(monkeypatch, tmp_path):
+    from urllib.parse import quote
+
+    resources, pid = _install(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        alias = "角色/UI"
+        upload = _upload(client, pid, alias, _csv(("月", "Moon")))
+        assert upload.status_code == 200
+        assert resources.terminology(pid).lookup("月") == "Moon"
+        deleted = client.delete(f"/api/v1/terminology/tables/{quote(alias, safe='')}", params={"project_id": pid})
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["tables"] == []
+        assert resources.terminology(pid).lookup("月") is None
+
+
+def test_dot_segments_are_rejected_before_creating_unaddressable_tables(monkeypatch, tmp_path):
+    resources, pid = _install(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        for alias in (".", "..", "game/../characters", "./area"):
+            response = _upload(client, pid, alias, _csv(("月", "Moon")))
+            assert response.status_code == 400
+        assert resources.terminology_tables(pid) == []
+
+
+def test_ambiguous_upload_cannot_choose_another_project_or_replace_a_table(monkeypatch, tmp_path):
+    resources, pid = _install(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        upload = "/api/v1/terminology/tables/upload"
+        first = ("file", ("first.csv", _csv(("月", "PrivateFirst"))))
+        last = ("file", ("last.csv", _csv(("月", "PrivateLast"))))
+        for params, files in [
+            ([("project_id", "unknown"), ("project_id", pid), ("alias", "Base")], [last]),
+            ([("project_id", pid), ("alias", "Base"), ("alias", "Other")], [last]),
+            ({"project_id": pid, "alias": "Base"}, [first, last]),
+        ]:
+            response = client.post(upload, params=params, files=files)
+            assert response.status_code == 422
+            assert "Private" not in response.text
+            assert resources.terminology_tables(pid) == []
+
+
+def test_a_problem_with_another_table_is_not_reported_as_missing_target(monkeypatch, tmp_path):
+    resources, pid = _install(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        assert _upload(client, pid, "A", _csv(("月", "Moon"))).status_code == 200
+        assert _upload(client, pid, "B", _csv(("日", "Sun"))).status_code == 200
+        first, second = [path for _, path in resources.profile(pid).terminology_tables]
+        second.write_text("{")
+        response = client.delete("/api/v1/terminology/tables/A", params={"project_id": pid})
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "project_resource_invalid"
+        assert str(first.parent) not in response.text
+        assert first.exists() and second.exists()
+        assert client.delete("/api/v1/terminology/tables/B", params={"project_id": pid}).status_code == 200

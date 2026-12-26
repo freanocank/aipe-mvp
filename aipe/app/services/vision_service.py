@@ -2,7 +2,7 @@
 
 模型与主 LLM 同源：``VISION_MODEL`` 未显式设置时回落到 ``llm_model``，base_url / api_key
 也复用 ``llm_*``。三者同源才不会出现「模型名与网关不匹配」的必失败请求（缺口 5.7）。
-失败模式：所有异常静默降级返回 None，上层永远不会收到异常。
+网关错误或无效响应降级为 None。
 内置按图片 URL + system prompt 的进程内内存缓存。
 """
 
@@ -12,7 +12,7 @@ import base64
 import logging
 import time
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAIError
 
 from app.config import Settings
 
@@ -124,7 +124,7 @@ class VisionService:
                 self._cache[cache_key] = result
                 logger.info("vision done chars=%d", len(result))
             return result
-        except Exception as exc:
+        except (OpenAIError, OSError, RuntimeError, ValueError, AttributeError, IndexError, TypeError) as exc:
             logger.warning(
                 "provider_call_completed",
                 extra={

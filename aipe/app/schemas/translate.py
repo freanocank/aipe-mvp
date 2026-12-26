@@ -1,6 +1,11 @@
+import csv
+import io
+import json
+from collections.abc import Iterator
+
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.config import DEFAULT_RAG_THRESHOLD
+from app.config import DEFAULT_RAG_THRESHOLD, MAX_BATCH_SIZE, MAX_RAG_TOP_K
 from app.services.languages import (
     normalize_language_code,
     resolve_optional_language_pair,
@@ -14,10 +19,10 @@ class TranslateRequest(BaseModel):
     )
     source_lang: str = Field("zh", description="源语言")
     target_lang: str = Field("en", description="目标语言")
-    batch_size: int = Field(50, ge=1, le=500, description="每批次处理句数")
+    batch_size: int = Field(50, ge=1, le=MAX_BATCH_SIZE, description="每批次处理句数")
     enable_rag: bool = Field(True, description="是否启用 RAG")
     rag_threshold: float = Field(DEFAULT_RAG_THRESHOLD, ge=0.0, le=1.0, description="RAG 相似度阈值")
-    rag_top_k: int = Field(3, ge=1, le=10, description="RAG 返回 Top-K")
+    rag_top_k: int = Field(3, ge=1, le=MAX_RAG_TOP_K, description="RAG 返回 Top-K")
     rag_collection: str | None = Field(None, description="指定 RAG 检索的 Qdrant collection 名，不填则用默认值")
     project_id: str | None = Field(None, description="项目档案 ID，如 wwm/zh-en；不填使用默认项目或旧全局状态")
     task_id: str | None = Field(None, description="任务ID（断点续传用）")
@@ -111,3 +116,68 @@ class BatchTranslateResponse(BaseModel):
     results: list[TranslationResult] = Field(default_factory=list, description="翻译结果列表")
     progress_pct: float = Field(0.0, description="进度百分比")
     status: str = Field(..., description="running | completed | resumed")
+
+
+
+TRANSLATION_CSV_HEADER = [
+    "source",
+    "translation",
+    "translation_reason",
+    "status",
+    "content_type",
+    "terminology_used",
+    "rag_references",
+    "tm_exact_match_used",
+    "tm_exact_match_source",
+    "tm_exact_match_target",
+    "tm_exact_match_status",
+    "tm_exact_match_score",
+    "web_references",
+    "web_search_triggered",
+    "image_analysis",
+    "error_msg",
+]
+
+
+def translation_csv_chunks(resp: BatchTranslateResponse) -> Iterator[bytes]:
+    """Keep a small output buffer and only yield at CSV record boundaries."""
+    buf = io.StringIO(newline="")
+    buf.write("\ufeff")
+    # utf-8-sig 让 Excel 直接识别为 UTF-8。
+    writer = csv.writer(buf)
+    writer.writerow(TRANSLATION_CSV_HEADER)
+    for r in resp.results:
+        term_json = json.dumps(r.terminology_used, ensure_ascii=False) if r.terminology_used else ""
+        rag_json = (
+            json.dumps(r.rag_references, ensure_ascii=False) if r.rag_references else ""
+        )
+        web_json = (
+            json.dumps(r.web_references, ensure_ascii=False) if r.web_references else ""
+        )
+        web_triggered = "" if r.web_search_triggered is None else str(r.web_search_triggered).lower()
+        writer.writerow(
+            [
+                r.source,
+                r.translation,
+                r.translation_reason or "",
+                r.status,
+                r.content_type or "",
+                term_json,
+                rag_json,
+                str(r.tm_exact_match_used).lower(),
+                r.tm_exact_match_source or "",
+                r.tm_exact_match_target or "",
+                r.tm_exact_match_status or "",
+                "" if r.tm_exact_match_score is None else str(r.tm_exact_match_score),
+                web_json,
+                web_triggered,
+                r.image_analysis or "",
+                r.error_msg or "",
+            ]
+        )
+        if buf.tell() >= 32 * 1024:
+            yield buf.getvalue().encode("utf-8")
+            buf.seek(0)
+            buf.truncate()
+    if buf.tell():
+        yield buf.getvalue().encode("utf-8")

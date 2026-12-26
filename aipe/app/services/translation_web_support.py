@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import logging
 
+import httpx
+from openai import OpenAIError
+
+from app.errors import TranslationError
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
 from app.schemas.web_search import WebSearchResult
@@ -68,17 +72,21 @@ class TranslationWebSupport:
                 query,
                 prefix=web_search_prefix,
             )
-        except Exception:
-            logger.exception("web search 异常，降级为空参考")
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError, OpenAIError, TranslationError) as exc:
+            logger.warning("web search 异常，降级为空参考: %s", type(exc).__name__)
             references = []
 
         if enable_vision and references and self.vision_svc:
             first = references[0]
             if first.image_url and first.image_analysis is None:
-                analysis = await self.vision_svc.analyze_image(
-                    first.image_url,
-                    system_prompt=vision_system_prompt,
-                )
+                try:
+                    analysis = await self.vision_svc.analyze_image(
+                        first.image_url,
+                        system_prompt=vision_system_prompt,
+                    )
+                except (OSError, RuntimeError, ValueError, httpx.HTTPError, OpenAIError, TranslationError) as exc:
+                    logger.warning("配图分析失败，保留文本参考: %s", type(exc).__name__)
+                    analysis = None
                 if analysis:
                     references[0] = first.model_copy(update={"image_analysis": analysis})
         return references, True
@@ -108,6 +116,8 @@ class TranslationWebSupport:
                 "target": reference.target,
                 "score": round(reference.score, 4),
             }
+            if reference.context:
+                item["context"] = reference.context
             if reference.status:
                 item["status"] = reference.status
             output.append(item)

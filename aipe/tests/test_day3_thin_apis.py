@@ -18,6 +18,7 @@ from app.main import app
 from app.schemas.rag import RAGSearchResult
 from app.schemas.web_search import WebSearchResult
 from app.services.project_service import ProjectProfileError
+from app.services.rag_service import RAGService
 from app.services.web_search_service import (
     WebSearchInvalidResponse,
     WebSearchNotConfigured,
@@ -29,9 +30,6 @@ from app.services.web_search_service import (
 )
 
 
-from app.services.rag_service import RAGService
-
-
 class FakeRAGService:
     search_collections = RAGService.search_collections
 
@@ -39,7 +37,7 @@ class FakeRAGService:
         self.error = error
         self.calls: list[dict] = []
 
-    async def search(self, query, *, threshold, top_k, collection, source_lang, target_lang, exclude_disabled=False):
+    async def search(self, query, *, threshold, top_k, collection, source_lang, target_lang, exclude_disabled=True, _vectors=None):
         self.calls.append(
             {
                 "query": query,
@@ -513,3 +511,39 @@ def test_day3_routes_declare_success_response_models():
     assert web_response["content"]["application/json"]["schema"]["$ref"].endswith(
         "/WebSearchResponse"
     )
+
+
+def test_manual_rag_search_inherits_top_k_but_keeps_explicit_default():
+    rag = FakeRAGService()
+    _override_rag(rag, settings=_settings(rag_top_k=6))
+    for options in [{}, {"top_k": 3}]:
+        response = TestClient(app).post("/api/v1/rag/search", json={"query": "hello", **options})
+        assert response.status_code == 200
+    assert [call["top_k"] for call in rag.calls] == [6, 3]
+
+
+@pytest.mark.parametrize("scope", ["project", "special", "global", "legacy"])
+def test_disabled_libraries_never_reach_vector_search(tmp_path, monkeypatch, scope):
+    from app.services.rag_library_service import RAGLibraryRegistry
+
+    registry = RAGLibraryRegistry(tmp_path / "rag.json")
+    library, _ = registry.prepare("global" if scope == "global" else "special", "Hidden")
+    registry.save(library)
+    registry.update(library.id, disabled=True)
+    monkeypatch.setattr("app.api.rag.get_rag_library_registry", lambda: registry)
+    monkeypatch.setattr("app.services.rag_library_service.get_rag_library_registry", lambda: registry)
+    rag = FakeRAGService()
+    _override_rag(
+        rag, projects=FakeProjects(collection=library.collection),
+        settings=_settings(rag_global_collection=library.collection),
+    )
+    request = {
+        "legacy": {"collection": library.collection},
+        "global": {"scope": "global"},
+        "special": {"scope": "special", "library_id": library.id},
+        "project": {"scope": "project", "project_id": "game"},
+    }[scope]
+    response = TestClient(app).post("/api/v1/rag/search", json={"query": "word", **request})
+    assert not rag.calls
+    assert response.status_code == 200
+    assert not response.json()["results"]

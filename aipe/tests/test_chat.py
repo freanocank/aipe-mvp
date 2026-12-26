@@ -260,6 +260,7 @@ async def test_provider_never_retries_after_first_chunk():
 
     with pytest.raises(TranslationError, match="暂时不可用"):
         async for chunk in service.stream_chat([{"role": "user", "content": "hello"}]):
+            assert isinstance(chunk, str)
             chunks.append(chunk)
 
     assert chunks == ["partial"]

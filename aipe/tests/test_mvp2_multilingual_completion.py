@@ -102,7 +102,7 @@ def test_wide_glossary_parser_preserves_missing_languages_and_variants():
         {"source": "待定", "translations": {}},
     ]
     variants = parse_multilingual_terminology_bytes(
-        "source,en\nStart,Begin\nstart,Commence\n".encode(), "duplicate.csv", ["en"],
+        b"source,en\nStart,Begin\nstart,Commence\n", "duplicate.csv", ["en"],
     )
     assert [item["translations"]["en"] for item in variants] == ["Begin", "Commence"]
 
@@ -203,7 +203,7 @@ async def test_rag_index_and_search_include_language_payload_and_filter():
     service._ensure_collection = AsyncMock()
     service._read_collection_size = AsyncMock(return_value=2)
     client = SimpleNamespace(
-        upsert=AsyncMock(),
+        upsert=AsyncMock(return_value=SimpleNamespace(status="completed")),
         query_points=AsyncMock(return_value=SimpleNamespace(points=[])),
     )
     service._client_instance = client

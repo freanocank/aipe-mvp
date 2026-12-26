@@ -12,7 +12,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-
 COPY_SPECS = (
     (
         "entities_runtime_registry",
@@ -166,14 +165,12 @@ def _atomic_copy(source: Path, destination: Path) -> None:
 
 def _atomic_gzip(source: Path, destination: Path) -> None:
     temporary = destination.with_suffix(destination.suffix + ".tmp")
-    with source.open("rb") as source_handle, temporary.open("wb") as raw_handle:
-        with gzip.GzipFile(
-            filename="",
-            mode="wb",
-            fileobj=raw_handle,
-            mtime=0,
-        ) as compressed:
-            shutil.copyfileobj(source_handle, compressed, length=1024 * 1024)
+    with (
+        source.open("rb") as source_handle,
+        temporary.open("wb") as raw_handle,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_handle, mtime=0) as compressed,
+    ):
+        shutil.copyfileobj(source_handle, compressed, length=1024 * 1024)
     temporary.replace(destination)
 
 
@@ -189,7 +186,7 @@ def _atomic_json(path: Path, value: Any) -> None:
 def _load_json(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
-        raise ValueError(f"JSON 顶层不是对象: {path}")
+        raise TypeError(f"JSON 顶层不是对象: {path}")
     return value
 
 
@@ -203,8 +200,7 @@ def _numeric_validation_errors(value: Any, trail: str = "") -> list[str]:
                 and not isinstance(item, bool)
                 and (
                     key in {"validation_error_count", "final_error_count"}
-                    or key.endswith("_parse_errors")
-                    or key.endswith("_boundary_errors")
+                    or key.endswith(("_parse_errors", "_boundary_errors"))
                 )
                 and item != 0
             ):
@@ -231,23 +227,21 @@ def _write_knowledge_archive(work_dir: Path, destination: Path) -> int:
     if len(files) != 18:
         raise ValueError(f"knowledge parts 应为 18，实际 {len(files)}")
     temporary = destination.with_suffix(destination.suffix + ".tmp")
-    with temporary.open("wb") as raw_handle:
-        with gzip.GzipFile(
-            filename="",
-            mode="wb",
-            fileobj=raw_handle,
-            mtime=0,
-        ) as compressed:
-            with tarfile.open(fileobj=compressed, mode="w") as archive:
-                for source in files:
-                    info = archive.gettarinfo(str(source), arcname=source.name)
-                    info.uid = 0
-                    info.gid = 0
-                    info.uname = ""
-                    info.gname = ""
-                    info.mtime = 0
-                    with source.open("rb") as source_handle:
-                        archive.addfile(info, source_handle)
+    with temporary.open("wb") as raw_handle, gzip.GzipFile(
+        filename="",
+        mode="wb",
+        fileobj=raw_handle,
+        mtime=0,
+    ) as compressed, tarfile.open(fileobj=compressed, mode="w") as archive:
+        for source in files:
+            info = archive.gettarinfo(str(source), arcname=source.name)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = 0
+            with source.open("rb") as source_handle:
+                archive.addfile(info, source_handle)
     temporary.replace(destination)
     return len(files)
 

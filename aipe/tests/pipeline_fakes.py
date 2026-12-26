@@ -70,7 +70,7 @@ class FakeRAG:
         self._diag_by_query = diagnostics_by_query or {}
         self.collection_calls: list[str | None] = []
 
-    async def search(self, query, threshold=None, top_k=None, collection=None, *, source_lang=None, target_lang=None, exclude_disabled=False):
+    async def search(self, query, threshold=None, top_k=None, collection=None, *, source_lang=None, target_lang=None, exclude_disabled=True, _vectors=None):
         self.calls.append((query, threshold, top_k))
         self.collection_calls.append(collection)
         if self._raise:
@@ -79,7 +79,7 @@ class FakeRAG:
             return list(self._by_query[query])
         return list(self._results)
 
-    async def search_with_diagnostics(self, query, threshold=None, top_k=None, collection=None, *, source_lang=None, target_lang=None, exclude_disabled=False):
+    async def search_with_diagnostics(self, query, threshold=None, top_k=None, collection=None, *, source_lang=None, target_lang=None, exclude_disabled=True, _vectors=None):
         self.calls.append((query, threshold, top_k))
         self.collection_calls.append(collection)
         self.diag_calls.append(query)

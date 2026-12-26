@@ -14,15 +14,24 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
 import os
 import re
 import threading
 import uuid
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, BinaryIO, Literal
+
+from app.schemas.rag import ImportJobResponse
+from app.utils.text_utils import read_strict_json
+
+logger = logging.getLogger(__name__)
 
 JobStatus = Literal[
     "queued",
@@ -47,15 +56,16 @@ TERMINAL_STATUSES: tuple[str, ...] = (
 
 def utc_now() -> str:
     """统一使用秒级 ISO-8601 UTC（与前端展示无关，仅用于排序与耗时计算）。"""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    except (TypeError, ValueError):
         return None
 
 
@@ -94,7 +104,8 @@ class ImportJob:
         started = _parse_ts(self.started_at)
         if started is None or self.done <= 0:
             return None
-        elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+        finished = _parse_ts(self.finished_at) if self.status in TERMINAL_STATUSES else None
+        elapsed = ((finished or datetime.now(UTC)) - started).total_seconds()
         if elapsed <= 0:
             return None
         return self.done / elapsed
@@ -139,52 +150,104 @@ class ImportJob:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "ImportJob":
-        known = {field_name for field_name in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-        data = {key: value for key, value in payload.items() if key in known}
-        data.setdefault("job_id", "")
-        data.setdefault("collection", "")
+    def from_dict(cls, payload: dict[str, Any]) -> ImportJob:
+        parsed = ImportJobResponse.model_validate(payload, strict=True)
+        if (not parsed.collection.strip() or not _parse_ts(parsed.created_at)
+                or not 0 <= parsed.done <= parsed.total or parsed.batch_size < 0 or parsed.concurrency < 0):
+            raise ValueError("invalid import job metadata")
+        data = {key: value for key, value in payload.items() if key in cls.__dataclass_fields__}
         data.setdefault("total", 0)
         data.setdefault("batch_size", 0)
         data.setdefault("concurrency", 0)
-        status = str(data.get("status") or "queued")
-        data["status"] = status if status in TERMINAL_STATUSES + ACTIVE_STATUSES else "failed"
         return cls(**data)
 
 
 class ImportJobStore:
-    """基于文件系统的 job 存储；单进程内用锁串行化读写。"""
+    """作业状态原子落盘。共享同一文件系统的工作进程用文件锁互斥导入。"""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self._lock = threading.Lock()
+        self._leases: dict[str, BinaryIO] = {}
+
+    def _acquire(self, name: str, namespace: str, *, shared: bool = False) -> BinaryIO | None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid5(uuid.NAMESPACE_URL, f"{namespace}:{name}")
+        handle = (self.root / f".{token}.lock").open("ab")
+        try:
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return None
+        except OSError:
+            handle.close()
+            raise
+        return handle
+
+    @contextmanager
+    def try_claim(
+        self, name: str, *, namespace: str = "collection", shared: bool = False,
+    ) -> Iterator[bool]:
+        """共享锁允许同一项目并行上传，删除需要独占锁。异步入库另持有集合锁。"""
+        handle = self._acquire(name, namespace, shared=shared)
+        try:
+            yield handle is not None
+        finally:
+            if handle is not None:
+                handle.close()
+
+    def busy(self, collection: str) -> bool:
+        with self.try_claim(collection) as acquired:
+            return not acquired or self.active_for_collection(collection) is not None
 
     def _path(self, job_id: str) -> Path:
         return self.root / f"{job_id}.json"
 
     @staticmethod
     def is_valid_job_id(job_id: str) -> bool:
-        return bool(JOB_ID_PATTERN.match(job_id or ""))
+        return isinstance(job_id, str) and JOB_ID_PATTERN.fullmatch(job_id) is not None
 
     def create(self, **kwargs: Any) -> ImportJob:
         job = ImportJob(job_id=f"imp_{uuid.uuid4().hex[:12]}", **kwargs)
         self.save(job)
         return job
 
-    def create_if_idle(self, *, collection: str, **kwargs: Any) -> ImportJob | None:
+    def create_if_idle(
+        self, *, collection: str, validate_collection: Callable[[str], None] | None = None, **kwargs: Any,
+    ) -> ImportJob | None:
         """在锁内完成「检查是否有活动任务 + 创建」，避免并发上传同时通过检查。"""
-        with self._lock:
-            if self._active_for_collection_locked(collection) is not None:
-                return None
-            job = ImportJob(job_id=f"imp_{uuid.uuid4().hex[:12]}", collection=collection, **kwargs)
-            self._write_locked(job)
-            return job
+        handle = self._acquire(collection, "collection")
+        if handle is None:
+            return None
+        try:
+            if validate_collection is not None:
+                validate_collection(collection)
+            with self._lock:
+                if self._active_for_collection_locked(collection) is not None:
+                    return None
+                job = ImportJob(job_id=f"imp_{uuid.uuid4().hex[:12]}", collection=collection, **kwargs)
+                self._write_locked(job)
+                self._leases[job.job_id] = handle
+                handle = None
+                return job
+        finally:
+            if handle is not None:
+                handle.close()
 
     def save(self, job: ImportJob) -> None:
         with self._lock:
-            self._write_locked(job)
+            try:
+                self._write_locked(job)
+            finally:
+                if job.status in TERMINAL_STATUSES:
+                    handle = self._leases.pop(job.job_id, None)
+                    if handle is not None:
+                        handle.close()
 
     def _write_locked(self, job: ImportJob) -> None:
+        if not self.is_valid_job_id(job.job_id):
+            raise ValueError("invalid import job id")
         self.root.mkdir(parents=True, exist_ok=True)
         target = self._path(job.job_id)
         tmp = target.with_suffix(".json.tmp")
@@ -197,16 +260,16 @@ class ImportJobStore:
     def get(self, job_id: str) -> ImportJob | None:
         if not self.is_valid_job_id(job_id):
             return None
-        path = self._path(job_id)
-        if not path.exists():
-            return None
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            payload = read_strict_json(self._path(job_id).read_bytes())
+            if not isinstance(payload, dict) or payload.get("job_id") != job_id:
+                raise ValueError("import job id mismatch")
+            return ImportJob.from_dict(payload)
+        except FileNotFoundError:
             return None
-        if not isinstance(payload, dict):
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("跳过无法读取的入库进度 job_id=%s type=%s", job_id, type(exc).__name__)
             return None
-        return ImportJob.from_dict(payload)
 
     def list(
         self,
@@ -251,15 +314,22 @@ class ImportJobStore:
             job = self.get(path.stem)
             if job is None or job.status not in ACTIVE_STATUSES:
                 continue
-            job.finish(
-                "interrupted",
-                error={
-                    "code": "import_interrupted",
-                    "message": "服务重启导致入库中断，请重新上传（重复上传不会产生重复条目）",
-                },
-            )
-            self.save(job)
-            recovered += 1
+            with self.try_claim(job.collection) as acquired:
+                if not acquired:
+                    continue
+                # 进程启动与另一个进程的最后一次 save 可能重叠。
+                job = self.get(path.stem)
+                if job is None or job.status not in ACTIVE_STATUSES:
+                    continue
+                job.finish(
+                    "interrupted",
+                    error={
+                        "code": "import_interrupted",
+                        "message": "服务重启导致入库中断，请重新上传（重复上传不会产生重复条目）",
+                    },
+                )
+                self.save(job)
+                recovered += 1
         return recovered
 
 

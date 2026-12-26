@@ -68,7 +68,7 @@ def test_bilingual_csv_is_scoped_to_primary_language(tmp_path):
 @pytest.mark.asyncio
 async def test_legacy_resume_default_tokens_only(tmp_path):
     tracker = ProgressTracker("legacy", tmp_path)
-    args = dict(total=1, batch_size=1, total_batches=1, sources=["a"])
+    args = {"total": 1, "batch_size": 1, "total_batches": 1, "sources": ["a"]}
     await tracker.init(**args, context={"enable_rag": True})
     await tracker.init(**args, context={"enable_rag": True, "protected_tokens": [[]]})
     with pytest.raises(ValueError, match="protected_tokens"):
@@ -161,7 +161,7 @@ def test_external_profiles_are_opt_in_and_directory_scoped(tmp_path, monkeypatch
     from app.config import get_settings
     from app.services.term_profiles import load_profile
 
-    args = dict(source_lang="zh", target_lang="en", rows=[dict(row_id="1", source="A")])
+    args = {"source_lang": "zh", "target_lang": "en", "rows": [{"row_id": "1", "source": "A"}]}
     monkeypatch.setattr(get_settings(), "term_profiles_dir", None)
     (tmp_path / "example.yaml").write_text("game_type: Example")
     with pytest.raises(ValidationError):
@@ -174,3 +174,78 @@ def test_external_profiles_are_opt_in_and_directory_scoped(tmp_path, monkeypatch
     for invalid in ["../example", "missing", "/example", "example.yaml"]:
         with pytest.raises(ValidationError):
             ExtractInput(**args, profile=invalid)
+
+
+def test_runtime_requirements_match_both_install_paths():
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).parents[1]
+    runtime = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    requirements = {
+        line.strip() for line in (root / "requirements.txt").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert set(runtime["dependencies"]) == requirements
+
+
+def test_chinese_tokenizers_can_start_from_a_cold_python_cache(tmp_path):
+    import subprocess
+    import sys
+
+    check = r"""
+import jieba
+from jieba import posseg
+assert jieba.lcut("月光无垠，支付50元。AI-2.0\r\n速率3.14%") == [
+    "月光", "无垠", "，", "支付", "50", "元", "。", "AI", "-", "2.0", "\r\n", "速率", "3.14%"
+]
+assert [(t.word, t.flag) for t in posseg.cut("支付", HMM=False)] == [("支付", "v")]
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-W", "error", "-X", f"pycache_prefix={tmp_path}", "-c", check],
+        check=True, timeout=30,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["completed", "acknowledged", "cycled", "empty", "dry"])
+async def test_language_migration_marks_only_writes_and_never_trusts_partial_updates(tmp_path, monkeypatch, outcome):
+    from app.config import Settings
+    from app.errors import TranslationError
+    from app.utils.progress_tracker import CorpusRevisions
+
+    settings = Settings(_env_file=None, progress_dir=str(tmp_path / "progress"))
+    registry = ProjectRegistry(tmp_path / "projects")
+    registry.create(name="solo", source_lang="en", target_lang="de", qdrant_collection="solo")
+    client = AsyncMock()
+    client.collection_exists.return_value = True
+    point = SimpleNamespace(id=1, payload={} if outcome != "empty" else {"source_lang": "en", "target_lang": "de"})
+    client.scroll.side_effect = [([point], n) for n in ([1, 2, 1, None] if outcome == "cycled" else [None])]
+    client.set_payload.return_value = SimpleNamespace(status=outcome)
+    monkeypatch.setattr(migration, "get_settings", lambda: settings)
+    monkeypatch.setattr(migration, "AsyncQdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(migration, "get_project_registry", lambda: registry)
+    monkeypatch.setattr(migration, "get_rag_library_registry", lambda: SimpleNamespace(list=list))
+    versions = CorpusRevisions(settings.progress_dir)
+    if outcome in {"acknowledged", "cycled"}:
+        with pytest.raises(TranslationError):
+            await migration.migrate(apply=outcome != "cycled")
+    else:
+        assert await migration.migrate(apply=outcome != "dry") == int(outcome != "empty")
+    assert bool(versions.snapshot(("solo",))) == (outcome in {"completed", "acknowledged"})
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_migration_does_not_leak_a_client_when_registry_fails(monkeypatch):
+    factory = AsyncMock()
+    opened = []
+    monkeypatch.setattr(migration, "AsyncQdrantClient", lambda **kw: opened.append(factory) or factory)
+
+    def broken():
+        raise ValueError("bad registry")
+
+    monkeypatch.setattr(migration, "get_rag_library_registry", broken)
+    with pytest.raises(ValueError, match="bad registry"):
+        await migration.migrate(apply=False)
+    assert not opened or factory.close.await_count == 1

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.dependencies import get_chat_service
+from app.errors import TranslationError
 from app.observability import get_request_id
 from app.schemas.chat import ChatStreamRequest
 from app.services.chat_service import ChatService
@@ -24,7 +26,7 @@ def _sse(payload: dict) -> str:
 @router.post("/stream", summary="内部 Chat 流式生成")
 async def chat_stream(
     request: ChatStreamRequest,
-    service: ChatService = Depends(get_chat_service),
+    service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> StreamingResponse:
     try:
         prepared = service.prepare(request)
@@ -55,7 +57,7 @@ async def chat_stream(
             if not emitted:
                 raise RuntimeError("chat provider returned no content")
             yield _sse({"type": "done"})
-        except Exception as exc:
+        except (TranslationError, RuntimeError, OSError, ValueError) as exc:
             logger.error(
                 "chat_generation_failed error_type=%s",
                 type(exc).__name__,

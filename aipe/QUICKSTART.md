@@ -4,6 +4,7 @@
 
 - Docker 和 Docker Compose
 - 项目允许使用的翻译模型和向量模型服务
+- 首次构建需能获取锁定的 Python 依赖，包括 GitHub 上的 [jieba 兼容补丁](https://github.com/fxsjy/jieba/pull/820)。该补丁尚未合入上游发布版，仓库固定了提交和 SHA-256。离线环境需预先准备对应归档或已构建的镜像。
 
 ---
 

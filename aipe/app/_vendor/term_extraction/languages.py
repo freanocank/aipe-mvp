@@ -103,8 +103,9 @@ def normalize_language_code(value: str) -> str:
         raise ValueError(f"无效的语言代码：{value}")
     parts = raw.split("-")
     normalized = [parts[0].lower()]
-    for part in parts[1:]:
-        normalized.append(part.title() if len(part) == 4 and part.isalpha() else part.upper())
+    normalized.extend(
+        part.title() if len(part) == 4 and part.isalpha() else part.upper() for part in parts[1:]
+    )
     return "-".join(normalized)
 
 

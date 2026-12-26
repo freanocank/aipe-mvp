@@ -85,6 +85,8 @@ http://localhost:8000/api/v1
 }
 ```
 
+一次上传只接收一个文件。重复提交同名表单字段或同名查询参数会返回 `422`。翻译和配置请求含重复 JSON 键或非有限数值时也会拒绝。项目资源无法读取时请检查项目档案及其引用，翻译请求可能返回 `400 project_resource_invalid`。
+
 语言对与档案冲突或编辑版本过期会返回 409。模型调用异常时，检查顶层错误以及批次中每条结果的 `status` 和 `error_msg`。
 
 ---
@@ -159,16 +161,20 @@ curl http://localhost:8000/api/v1/health
 
 | 字段 | 类型 | 必填 | 默认 | 描述 |
 |------|------|------|------|------|
-| `texts` | `string[]` | 是 | — | 待翻译中文文本列表 |
+| `texts` | `string[]` | 是 | — | 待翻译文本，1 至 5,000 行，更多行请使用文件上传 |
+| `project_id` | `string` | 否 | `DEFAULT_PROJECT` | 选择项目档案，未配置默认项目时使用全局资源 |
 | `source_lang` | `string` | 否 | 项目源语言或 `zh` | 源语言 |
 | `target_lang` | `string` | 否 | 项目主目标语言或 `en` | 目标语言 |
 | `protected_tokens` | `string[][]` | 否 | `null` | 按输入行提供必须保留的标记 |
-| `batch_size` | `integer` | 否 | `50` | 每批次并发处理句数，范围 `[1, 500]` |
+| `batch_size` | `integer` | 否 | `BATCH_SIZE` | 每批次处理句数，范围 `[1, 500]` |
 | `enable_rag` | `boolean` | 否 | `true` | 是否启用 RAG 检索增强 |
 | `enable_web_search` | `boolean` | 否 | `false` | 项目与服务允许时，仅在术语未命中且 RAG 诊断显示弱召回时外搜 |
+| `web_search_dense_threshold` | `float` | 否 | `WEB_SEARCH_DENSE_THRESHOLD` | 稠密召回弱匹配阈值，范围 `[0, 1]` |
+| `enable_vision` | `boolean` | 否 | `true` | 实际发生外搜且有配图时可分析配图 |
+| `use_tm_exact_match` | `boolean` | 否 | `false` | 在选中库内查找原文完全相同的译文，标记校验通过才直接采用，可独立于 `enable_rag` 启用 |
 | `rag_threshold` | `float` | 否 | `RAG_THRESHOLD` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
-| `rag_top_k` | `integer` | 否 | `3` | RAG 返回最相似的前 K 条，范围 `[1, 10]` |
-| `rag_collection` | `string \| null` | 否 | `null` | 指定 Qdrant collection 名，`null` 使用配置默认值 |
+| `rag_top_k` | `integer` | 否 | `RAG_TOP_K` | RAG 返回最相似的前 K 条，范围 `[1, 10]` |
+| `rag_collection` | `string \| null` | 否 | `null` | 指定 Qdrant collection 名，`null` 优先使用项目选择，未指定项目时使用配置默认值 |
 | `task_id` | `string \| null` | 否 | `null` | 自定义任务 ID，用于断点续传；不填则自动生成 16 位 hex |
 | `content_types` | `(string \| null)[] \| null` | 否 | `null` | 与 `texts` 一一对应的内容类型预标注；有值则跳过 LLM 自动分类 |
 | `dialog_mode` | `boolean` | 否 | `false` | 按 `dialog_ids` 聚合连续对话；提供非空 `dialog_ids` 时自动启用 |
@@ -181,13 +187,21 @@ curl http://localhost:8000/api/v1/health
 | `scene_tones` | `(string \| null)[] \| null` | 否 | `null` | 每句场景语气 |
 | `context_notes` | `(string \| null)[] \| null` | 否 | `null` | 每句人工上下文备注 |
 
-逐行参数与 `texts` 等长，长度不符返回 `422`。复用 `task_id` 时，输入、翻译参数和对话上下文需与原任务一致。发生冲突返回 `409` 并保留原进度。每个批次使用同一份术语快照。术语内容变化，或旧进度缺少本次需要的对话上下文或术语摘要时，请换用新的 `task_id`。
+逐行参数与 `texts` 等长，长度不符返回 `422`。省略 `dialog_mode` 且提供非空说话人、受话人、场景、关系阶段或备注时，自动按对话处理。没有对话 ID 的行独立翻译，相同原文也不合并。显式关闭对话模式且未传有效对话 ID 时，按普通文本处理。
 
-续传会重试失败行，并复核标记为成功的行。显式提供的 `protected_tokens` 必须按原顺序和次数保留。整组或对话重试会带上同组上下文，保留已通过复核的译文。术语候选按各自分类、备注和来源展示，结果中的 `terminology_used` 只记录本行命中。对话按时间排序，遇到冲突的显式文本类型时分段，译文按原始输入顺序返回。
+自定义 `task_id` 最长 237 个 UTF-8 字节。不能是纯空白、`.` 或 `..`，不得含路径分隔符或不可打印字符。查询和下载时将任务名作为一个 URL 路径段进行编码。
 
-JSON、文件翻译和手动检索的阈值省略时使用 `RAG_THRESHOLD`（默认 `0.85`），显式传入 `0` 有效。
+同一进度目录中，一个 `task_id` 同时只能执行一次。任务仍在执行时重复提交返回 `409`，可继续查询进度。每个任务固定使用启动时加载的术语、风格和项目语境。项目文件更新后，新任务会重新检查文件版本。
 
-单句、模板组和对话共用外搜规则。关闭 RAG 或代表句诊断失败时跳过外搜。模型返回空译文或无效的 `translation` 字段时，单句标记失败，模板组逐句重试，对话中未锁定的行整段标记失败。翻译记忆已锁定的行保留原译文。
+续传会核对输入、对话上下文、翻译参数和资源摘要。模型、风格、语言偏好、术语、启用的检索库选择或有效检索阈值发生变化时，返回 `409` 并保留原进度。旧进度缺少资源摘要时仍可查询，重新翻译请换用新的 `task_id`。通过 AIPE 接口、语料导入和迁移脚本写入的同名向量库也会更新版本。写入和翻译进程须共享支持 POSIX 文件锁的进度目录。库正在更新、任务执行期间库版本改变或进度记录损坏时，服务会拒绝使用冲突数据。绕过引擎直接修改 Qdrant 不会更新版本，应改用新任务号。
+
+续传会重试失败行，并复核标记为成功的行。显式提供的 `protected_tokens` 必须按原顺序和次数保留。自动识别的变量及标签会核对出现次数和成对标签的嵌套。未编号的 `%s`、`%d` 和自动编号的 `{}`、`{:.1f}` 分别保持各自的参数顺序，命名及显式编号的参数可以移动。`${user}` 与 `{user}` 分开校验，动态宽度和精度格式（如 `{score:.{precision}f}`）需完整保留。项目沿用完整旧版默认标签规则时，读取时自动采用修正后的默认规则，自定义规则保持原样。项目特有的标记可通过 `protected_tokens` 或项目标签规则保护。
+
+整组或对话重试会带上同组上下文，保留已通过复核的译文。术语候选按各自分类、备注和来源展示，结果中的 `terminology_used` 只记录本行命中。对话按时间排序，遇到冲突的显式文本类型时分段，译文按原始输入顺序返回。
+
+JSON、文件翻译和手动检索省略阈值或返回条数时使用 `RAG_THRESHOLD`（默认 `0.85`）和 `RAG_TOP_K`（默认 `3`）。阈值显式传入 `0` 有效。翻译请求省略批量大小和外搜阈值时使用 `BATCH_SIZE`（默认 `50`）和 `WEB_SEARCH_DENSE_THRESHOLD`（默认 `0.6`）。JSON 翻译的结构聚类开关由 `CLUSTER_ENABLED` 控制。
+
+单句、模板组和对话共用外搜规则。关闭 RAG、代表句诊断失败或组内部分检索失败时跳过外搜。模型返回空译文或无效的 `translation` 字段时，单句标记失败，模板组逐句重试，对话中未锁定的行整段标记失败。翻译记忆已锁定的行保留原译文。
 
 **响应** `200 OK` → [BatchTranslateResponse](#batchtranslateresponse)
 
@@ -252,22 +266,29 @@ curl -X POST http://localhost:8000/api/v1/translate \
 | 字段 | 类型 | 必填 | 默认 | 描述 |
 |------|------|------|------|------|
 | `file` | `file` | 是 | — | 待翻译文件，支持 `.txt/.csv/.xlsx/.xls/.json` |
-| `batch_size` | `integer` | 否 | `50` | 每批次处理句数，范围 `[1, 500]` |
+| `source_lang` | `string` | 否 | 项目源语言或 `zh` | 按指定语言读取原文列 |
+| `target_lang` | `string` | 否 | 项目主目标语言或 `en` | 选择译文语言及项目资源 |
+| `batch_size` | `integer` | 否 | `BATCH_SIZE` | 每批次处理句数，范围 `[1, 500]` |
 | `enable_rag` | `boolean` | 否 | `true` | 是否启用 RAG |
 | `enable_web_search` | `boolean` | 否 | `false` | 外搜条件同 JSON 翻译请求 |
+| `web_search_dense_threshold` | `float` | 否 | `WEB_SEARCH_DENSE_THRESHOLD` | 稠密召回弱匹配阈值，范围 `[0, 1]` |
+| `enable_vision` | `boolean` | 否 | `true` | 实际发生外搜且有配图时可分析配图 |
+| `use_tm_exact_match` | `boolean` | 否 | `false` | 在选中库内查找原文完全相同的译文，标记校验通过才直接采用，可独立于 `enable_rag` 启用 |
 | `rag_threshold` | `float` | 否 | `RAG_THRESHOLD` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
-| `rag_top_k` | `integer` | 否 | `3` | RAG Top-K，范围 `[1, 10]` |
-| `enable_cluster` | `boolean` | 否 | `true` | 是否启用结构聚类（整组翻译路径）；关闭后全部走单句路径 |
-| `dialog_mode` | `boolean` | 否 | `false` | 对话模式：按 `id` 聚合，按 `time` 排序，整段一次 LLM 调用；project workbook layout 声明固定对话段时自动启用 |
-| `project_id` | `string \| null` | 否 | `null` | 项目 profile ID；用于选择语言方向、style guide、RAG collection 和结构化上下文资产 |
+| `rag_top_k` | `integer` | 否 | `RAG_TOP_K` | RAG Top-K，范围 `[1, 10]` |
+| `enable_cluster` | `boolean` | 否 | `CLUSTER_ENABLED` | 普通文本是否按结构整组翻译，默认开启 |
+| `dialog_mode` | `boolean` | 否 | 自动识别 | 按对话编号聚合，按 `time` 排序，提供 `true` 时要求至少一个有效对话编号 |
+| `project_id` | `string \| null` | 否 | `DEFAULT_PROJECT` | 选择语言方向、风格指南、检索库和结构化语境 |
 | `rag_collection` | `string \| null` | 否 | `null` | 指定 Qdrant collection 名 |
 | `task_id` | `string \| null` | 否 | `null` | 自定义任务 ID（断点续传） |
+
+省略 `dialog_mode` 时，专用对话编号会触发分组。普通 `id` 列还需要说话人、时间等对话线索，避免把行号当成对话。只有说话人等语境信息的行会保留语境并独立翻译。显式传入 `false` 可关闭自动识别。项目模板声明的固定对话段仍会生效。
 
 **响应** `200 OK` → [BatchTranslateResponse](#batchtranslateresponse)
 
 **错误**：
 - `400` — 文件格式不支持、文件内容为空、`dialog_mode=true` 但文件无 `id` 列
-- `409` — 同一任务 ID 的输入或上下文与原任务冲突
+- `409` — 同一任务 ID 正在执行，或输入、上下文、资源摘要与原任务冲突
 
 **示例**：
 
@@ -289,7 +310,7 @@ curl -X POST http://localhost:8000/api/v1/translate/file \
 
 ### GET /translate/task/{task_id} — 查询任务状态
 
-查询已提交任务的进度和结果。任务执行中仅返回已完成的行，按原输入顺序排列，重复行按原出现次数计入进度。
+查询已提交任务的进度和结果。任务执行中仅返回已有结果的行，按原输入顺序排列，重复行按原出现次数计入进度。`completed` 包括返回 `error` 的行，请逐行检查 `status`。
 
 **路径参数**：
 
@@ -301,6 +322,7 @@ curl -X POST http://localhost:8000/api/v1/translate/file \
 
 **错误**：
 - `404` — 任务不存在
+- `409` — 进度记录损坏或不一致
 
 **示例**：
 
@@ -312,7 +334,7 @@ curl http://localhost:8000/api/v1/translate/task/a3f2c1b0e9d84f12
 
 ### GET /translate/task/{task_id}/csv — 导出 CSV
 
-将指定任务的翻译结果导出为 CSV 文件（UTF-8 BOM，Excel 可直接打开）。
+将指定任务的翻译结果导出为 CSV 文件（UTF-8 BOM，Excel 可直接打开）。仍有行未完成时返回 `409`，避免导出时原文与译文错行。
 
 **路径参数**：
 
@@ -323,7 +345,7 @@ curl http://localhost:8000/api/v1/translate/task/a3f2c1b0e9d84f12
 **响应** `200 OK`：
 
 - Content-Type: `text/csv; charset=utf-8`
-- Content-Disposition: `attachment; filename="{task_id}.csv"`
+- `Content-Disposition` 同时提供 ASCII 兼容文件名和 UTF-8 百分号编码的 `filename*`。
 
 **CSV 列说明**：
 
@@ -331,14 +353,21 @@ curl http://localhost:8000/api/v1/translate/task/a3f2c1b0e9d84f12
 |------|------|
 | `source` | 原文 |
 | `translation` | 译文 |
+| `translation_reason` | 模型给出的翻译理由，可能为空 |
 | `status` | `success` 或 `error` |
 | `content_type` | AI 预分类的文本类型 |
 | `terminology_used` | 命中的术语（JSON 字符串） |
 | `rag_references` | RAG 参考例句（JSON 字符串） |
+| `tm_exact_match_used` | 是否直接采用翻译记忆 |
+| `tm_exact_match_source`、`tm_exact_match_target` | 精确命中的原译文 |
+| `tm_exact_match_status`、`tm_exact_match_score` | 记忆条目的审校状态和分数 |
+| `web_references`、`web_search_triggered` | 联网参考资料和是否触发搜索 |
+| `image_analysis` | 搜索配图分析结果 |
 | `error_msg` | 错误信息（失败时） |
 
 **错误**：
 - `404` — 任务不存在
+- `409` — 进度记录损坏或不一致
 
 **示例**：
 
@@ -350,14 +379,16 @@ curl -o result.csv http://localhost:8000/api/v1/translate/task/a3f2c1b0e9d84f12/
 
 ## Terminology — 术语表
 
-服务启动时会自动从 `data/terminology/` 目录加载术语表。可通过 API 动态上传追加/更新。
-翻译流水线使用 Unicode 大小写不敏感匹配；术语按 source 长度降序排序，
-同一起点优先最长术语。匹配区间不重叠，同一 source 不区分大小写去重，
-同一术语在一段原文中多次出现也只向 Prompt 注入一次。
+服务启动时会自动从 `data/terminology/` 目录加载术语表。可通过 API 上传或替换。
+术语匹配使用 Unicode NFC 规范化和大小写折叠。同一起点优先匹配最长术语，匹配区间不重叠。单句、整组和对话都会保留同一原文的不同译名，并分别提供分类、备注和表名。重复命中的同一个候选只向模型发送一次。未具名的旧表对仅大小写等拼写差异、分类与备注均相同的原文保留一种拼写。建议统一原文写法或使用具名表。
+
+项目具名表通过 `POST /terminology/tables/upload?project_id=...&alias=...` 上传。可选查询参数 `target_lang` 指定通用译文列的语言，默认使用项目主目标语言。表名按 NFC、空白和大小写统一判断重名，重名时自动编号。通过 `GET /terminology/tables?project_id=...` 查看最终名称，使用 `DELETE /terminology/tables/{alias}?project_id=...` 撤回整张表，含斜杠的别名须保留完整路径。解除登记不会删除其他项目引用的原件。
+
+旧式 `{"source":"月","target":"Moon"}` 按项目主目标语言读取。宽表使用 `{"source":"月","translations":{"en":"Moon"}}`。已登记的表文件丢失时，请先恢复文件，或撤销该登记。
 
 ### POST /terminology/upload — 上传术语表
 
-上传术语表文件，新术语追加入库，已存在的中文词条自动更新目标译文。
+上传会替换所选语言对的全局术语表。查询参数 `project_id` 指定项目时，只替换历史单表中对应目标语的内容，保留其他语言、具名术语表和关联库。可同时传入查询参数 `source_lang` 和 `target_lang` 选择语言对。原文和译文列可使用 `source`、`target` 或相应语种表头，下表以中译英为例。
 
 **请求体** `multipart/form-data`：
 
@@ -374,7 +405,7 @@ curl -o result.csv http://localhost:8000/api/v1/translate/task/a3f2c1b0e9d84f12/
 | 类型（可选）| `category`、`类型`、`分类` |
 | 备注（可选）| `notes`、`note`、`备注`、`说明` |
 
-> 若列名不匹配任何别名，退化为按列序取第 1 列为原文、第 2 列为译文。
+> 无表头的双列数据可按原文、译文顺序读取。已有语种或字段标识时须能唯一识别方向，缺少相应列或方向冲突会拒绝导入。
 
 **响应** `200 OK` → [TerminologyUploadResponse](#terminologyuploadresponse)
 
@@ -390,10 +421,10 @@ curl -X POST http://localhost:8000/api/v1/terminology/upload \
 
 ```json
 {
-  "total": 1024,
+  "total": 68,
   "added": 56,
   "updated": 12,
-  "message": "术语表加载成功，previous_total=956, duplicates_skipped=3"
+  "message": "术语表加载成功，previous_total=956, repeated_sources=3"
 }
 ```
 
@@ -401,7 +432,7 @@ curl -X POST http://localhost:8000/api/v1/terminology/upload \
 
 ### GET /terminology — 查询术语表
 
-分页查询当前内存中加载的所有术语。
+按候选条目分页，同一原文的多种译名和不同语境分别占一条。
 
 **查询参数**：
 
@@ -439,6 +470,18 @@ curl "http://localhost:8000/api/v1/terminology?limit=50&offset=0"
 
 RAG（Retrieval-Augmented Generation）模块使用 Qdrant 向量数据库存储双语语料，翻译时自动检索相似例句作为 LLM 参考。检索采用**混合检索**（Dense + BM25 + RRF 融合排序）策略，并按语料审校状态进行优先级加权排序。
 
+双语语料和单语参考的检索受 `RAG_SEARCH_TIMEOUT` 限制，默认 8 秒。若 Qdrant 的点查询遇到远端协议中断或读取连接错误，仅对受影响的只读请求重试一次，共用原超时预算，不重新生成向量。超时、取消、格式错误及写入不适用这次重试。
+
+### 语料库管理和项目订阅
+
+用 `POST /rag/libraries/upload` 上传具名库。表单需提供 `file`、`scope`（`global` 或 `special`）和 `name`。指定 `project_id` 时，按该项目的语言设置解析文件，按项目的正式编号记录归属。同一项目、同一作用域内的同名上传会追加到同一个库。
+
+用 `GET /rag/libraries` 查看完整列表。`global_libraries` 按显示名排序，旧版字段 `global_library` 与默认检索一样，按登记顺序选择第一个启用的全局库。无法查询向量统计时，库状态为 `unknown`，此时不要用点数判断是否需要重新上传。
+
+用 `PATCH /rag/libraries/{library_id}` 更新 `alias` 或 `disabled`。原始别名最多 120 个字符，合并多余空白后最多 100 个字符。传 `null` 清除别名。重名返回 `409`，无效输入返回 `422`，找不到库返回 `404`。停用后，后续翻译的主库和参考库都不会再检索该集合。
+
+用 `PATCH /projects/{project_id}/rag-libraries` 提交 `library_ids`。从未设置时默认检索项目自己的集合，空列表表示不使用主语料库。删除项目前，若其他项目把所属库用作默认库、参考库或订阅库，接口会返回 `409`。先调整其他项目的引用再重试。正在导入或删除的资源可能暂时无法重新绑定。已删除的集合名称不能重新绑定或继续写入，请为新库选择新名称。
+
 ### POST /rag/corpus/upload — 上传语料
 
 上传双语语料并写入向量数据库。
@@ -447,10 +490,15 @@ RAG（Retrieval-Augmented Generation）模块使用 Qdrant 向量数据库存储
 
 | 字段 | 类型 | 必填 | 描述 |
 |------|------|------|------|
-| `file` | `file` | 是 | 双语语料文件，支持 `.xlsx` / `.xls` / `.csv` / `.json` |
-| `collection` | `string \| null` | 否 | 目标 Qdrant collection 名，不填使用默认值；不存在时自动创建 |
+| `file` | `file` | 是 | 双语语料文件，支持 `.xlsx` / `.xls` / `.csv` / `.json` / `.tmx` |
+| `collection` | `string \| null` | 否 | 目标 Qdrant collection 名，与 `project_id` 互斥 |
+| `project_id` | `string` | 否 | 使用项目绑定的语料库，两者都省略则使用服务默认库 |
+| `source_lang`、`target_lang` | `string` | 否 | 成对提供语言代码，项目模式省略时沿用档案 |
+| `mode` | `string` | 否 | `sync` 同步，`async` 异步，`auto` 自动选择（默认） |
 
-**文件格式要求**：
+异步提交返回 `202` 和 `job_id`，通过 `GET /rag/imports/{job_id}` 读取进度，查看 `done`、`total` 和 `percent`。`status=succeeded` 才表示入库成功。同步响应中的 `indexed` 表示成功写入数。`auto` 在行数大于 `RAG_ASYNC_ROW_THRESHOLD`（默认 5,000）时异步，阈值小于等于零时始终异步。`RAG_ASYNC_ENABLED=false` 会使所有模式同步执行。同一库已有导入任务时返回 `409`。
+
+**双语语料列名示例（中译英）**
 
 | 列 | 识别的列名 |
 |----|-----------|
@@ -514,16 +562,14 @@ curl -X POST http://localhost:8000/api/v1/rag/corpus/upload \
 
 | 字段 | 类型 | 必填 | 默认 | 描述 |
 |------|------|------|------|------|
-| `query` | `string` | 是 | — | 检索原文（中文） |
+| `query` | `string` | 是 | — | 检索原文 |
 | `threshold` | `float` | 否 | `RAG_THRESHOLD` | 相似度阈值，范围 `[0.0, 1.0]` |
-| `top_k` | `integer` | 否 | `3` | 返回最相似前 K 条，范围 `[1, 10]` |
+| `top_k` | `integer` | 否 | `RAG_TOP_K` | 返回最相似前 K 条，范围 `[1, 10]` |
 | `collection` | `string \| null` | 否 | `null` | 仅旧版兼容；与 `scope` 互斥 |
 | `scope` | `global \| project \| special \| null` | 否 | `null` | 服务端检索库作用域 |
 | `project_id` | `string \| null` | 否 | `null` | 仅 `scope=project` 时必填 |
 
-`global` 使用 `RAG_GLOBAL_COLLECTION`，`project` 使用项目 profile 的
-`qdrant_collection`，`special` 使用 `RAG_SPECIAL_COLLECTION`。对应配置缺失时
-拒绝检索（fail closed）；响应不返回 collection。
+可选的 `source_lang` 和 `target_lang` 需成对提供。项目模式按档案勾选的库检索，未配置库列表时回退到项目 `qdrant_collection`，显式空列表表示不检索。停用的库不参与检索。全局与专用作用域优先解析已登记的库，未指定时按服务配置选择，无法解析时返回错误。
 
 **响应** `200 OK` → [RAGSearchResponse](#ragsearchresponse)
 
@@ -673,11 +719,11 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 
 | 字段 | 类型 | 描述 |
 |------|------|------|
-| `task_id` | `string` | 任务唯一 ID（16 位 hex） |
+| `task_id` | `string` | 任务唯一 ID，未指定时生成 16 位十六进制字符串 |
 | `total` | `integer` | 总句数 |
-| `completed` | `integer` | 已完成句数 |
+| `completed` | `integer` | 已有结果的行数，含失败行 |
 | `progress_pct` | `float` | 完成百分比（0.0 ~ 100.0） |
-| `status` | `string` | `running` \| `completed` \| `resumed` |
+| `status` | `string` | `running` \| `completed` \| `resumed-completed` |
 | `results` | `TranslationResult[]` | 翻译结果列表 |
 
 ### TranslationResult
@@ -690,6 +736,13 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | `content_type` | `string \| null` | AI 预分类的文本类型（如 `dialog`、`narrative`、`skill`） |
 | `terminology_used` | `object[]` | 命中的术语列表，每项含 `source`、`target` 等字段 |
 | `rag_references` | `object[] \| null` | RAG 检索到的参考例句（见 RAGSearchResult） |
+| `translation_reason` | `string \| null` | 翻译理由 |
+| `tm_exact_match_used` | `boolean` | 是否采用精确记忆 |
+| `tm_exact_match_source`、`tm_exact_match_target`、`tm_exact_match_status` | `string \| null` | 精确记忆的原文、译文和审校状态 |
+| `tm_exact_match_score` | `float \| null` | 精确记忆的分数 |
+| `web_references` | `object[] \| null` | 联网参考 |
+| `web_search_triggered` | `boolean \| null` | 是否触发外搜，未启用时可为空 |
+| `image_analysis` | `string \| null` | 配图分析 |
 | `error_msg` | `string \| null` | 翻译失败时的错误信息 |
 
 ### RAGSearchResult
@@ -738,16 +791,18 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 |------|------|------|
 | `total` | `integer` | 本次上传总条数 |
 | `indexed` | `integer` | 成功写入向量库的条数 |
+| `collection` | `string \| null` | 目标库 |
+| `job_id`、`status` | `string \| null` | 异步任务编号与状态 |
 | `message` | `string` | 状态说明 |
 
 ### TerminologyUploadResponse
 
 | 字段 | 类型 | 描述 |
 |------|------|------|
-| `total` | `integer` | 当前内存中术语总数 |
-| `added` | `integer` | 本次新增条数 |
-| `updated` | `integer` | 本次更新条数 |
-| `message` | `string` | 状态说明，含重复跳过数 |
+| `total` | `integer` | 当前可用的候选总数，项目模式包括具名表和关联库 |
+| `added` | `integer` | 本次上传中原文未出现过的候选条数 |
+| `updated` | `integer` | 本次上传中原文已存在的候选条数 |
+| `message` | `string` | 状态说明，含重复原文数 |
 
 ### TerminologyListResponse
 
@@ -760,10 +815,11 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 
 | 字段 | 类型 | 描述 |
 |------|------|------|
-| `source` | `string` | 中文原文 |
-| `target` | `string` | 英文译文 |
+| `source` | `string` | 源语言原文 |
+| `target` | `string` | 目标语言译文 |
 | `category` | `string \| null` | 类型（角色名 / 地名 / 物品 / 技能 等） |
 | `notes` | `string \| null` | 备注 |
+| `table` | `string \| null` | 来源表名 |
 
 ### StyleGuideUploadResponse
 
@@ -797,13 +853,15 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | `.csv` / `.xlsx` / `.xls` | 需含原文列（`中文`/`原文`/`source` 等），可选 `content_type`/`文本类型` 列 |
 | `.json` | 字符串数组 `["句子1", "句子2"]`，或对象数组 `[{"source": "...", "content_type": "..."}]` |
 
-**对话模式额外列（`dialog_mode=true` 时需要）**：
+`protected_tokens` 可指定逐行保护的标记。JSON 对象使用字符串数组，CSV 与 Excel 单元格使用 JSON 数组文本，例如 `["{n}","%s"]`。工作簿模板可通过 `protected_tokens_column` 指向该列。
+
+**对话模式的额外列**
 
 | 列 | 识别名 | 说明 |
 |----|--------|------|
 | 对话 ID | `id`、`dialog_id`、`对话id`、`对话编号`、`dialogue_id` | 相同 ID 的行聚合为同一段对话 |
 | 说话人 | `说话人`、`speaker`、`speaker_id`、`角色`、`角色信息 无需本地化`、`name`、`character`、`actor` | 当前行实际说话人；只匹配该角色的 voice 规则 |
-| 时刻 | `time`、`时间`、`时刻`、`timestamp`、`t` | 数值型，用于对话内排序 |
+| 时刻 | `time`、`时间`、`时刻`、`timestamp`、`t` | 数值秒、Excel 时刻或 `HH:MM:SS`，支持小数秒，用于对话内排序 |
 | 受话人 | `addressee`、`addressee_id(s)`、`受话人`、`对话对象` | 当前行对话对象；用于人物与关系命中 |
 | 场景 ID | `scene_id`、`Scene ID`、`场景ID`、`场景编号` | 优先精确匹配 profile 场景；缺失时再用原文 trigger 推断 |
 | 关系阶段 | `relationship_stage`、`Relationship Stage`、`关系阶段` | 选择阶段性人物关系和语境规则 |
@@ -811,15 +869,19 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | 上下文备注 | `context_note`、`Context Note`、`上下文备注`、`语境备注`、`参考信息` | 最小必要的人工场景说明 |
 
 所有对话上下文字段必须与原文逐行对齐；按 `time` 排序时会与对应原文一起移动。单行对话仍保留这些字段，再由 pipeline 委托给单句翻译。
-常规 XLSX 按工作表顺序读取所有可见页，忽略空白页和隐藏页。多页文件的每个非空页都要有原文列，推荐使用 `source` 或源语言代码。缺列会报告页名并拒绝整次导入。若所选 profile 声明 `content_scope.workbook_layout`，服务会按指定 sheet、行范围和列位读取非标准客户模板，不再假定首个 sheet 的首行为表头。
+同一条语境规则的多个条件须在同一行同时成立。姓名和角色编号优先完整匹配，显式场景优先于对话编号和原文触发词。标为 `rejected` 或 `deprecated` 的事实、关系和规则不会注入提示词。
+
+常规 XLSX 和 XLS 按工作表顺序读取所有可见页，忽略空白页和隐藏页。多页文件的每个非空页都要有原文列，推荐使用 `source` 或源语言代码。缺列会报告页名并拒绝整次导入。若所选 profile 声明 `content_scope.workbook_layout`，服务会按指定 sheet、行范围和列位读取非标准客户模板，不再假定首个 sheet 的首行为表头。
 
 ### 术语表文件（`/terminology/upload`）
 
-支持 `.xlsx` / `.xls` / `.csv`，必须含中文原文和英文译文两列（列名识别规则见上方接口说明）。重复中文词条自动跳过（保留首次出现）。
+支持 `.xlsx` / `.xls` / `.csv`，必须含原文和译文两列（列名识别规则见上方接口说明）。原文、译文、分类和备注均相同才去重。Excel 多工作表中没有显式分类的条目采用工作表名作为分类。CSV 中的 `NA`、`NULL` 等字面文本会保留。
 
 ### 双语语料文件（`/rag/corpus/upload`）
 
-支持 `.xlsx` / `.xls` / `.csv` / `.json`。JSON 格式需为对象数组，每个对象至少含 `source`（原文）和 `target`（译文）字段。可选 `context`（场景说明）和 `status`（审校状态）字段。
+支持 `.xlsx` / `.xls` / `.csv` / `.json` / `.tmx`。按 [TMX 1.4b](https://www.ttt.org/oscarStandards/tmx/tmx14b.html) 的结构，译文来自 `body/tu/tuv/seg`，上层备注和属性不会拼入文本。AIPE 优先采用指定的语言对，其次读取翻译单元和文件头的 `srclang`。没有明确源语言时（包括 `*all*`）按可用语言变体的文件顺序选择，建议多语言 TMX 明确指定语言对。
+
+JSON 格式需为对象数组，每个对象至少含 `source`（原文）和 `target`（译文）字段。可选 `context`（场景说明）和 `status`（审校状态）字段。
 
 ### 风格指南文件（`/style-guide/upload`）
 
@@ -841,7 +903,7 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | `LLM_TIMEOUT` | `60.0` | 单次 LLM 调用超时（秒） |
 | `LLM_MAX_RETRIES` | `5` | LLM 调用最大重试次数 |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding 模型名称 |
-| `EMBEDDING_DIMENSIONS` | `null` | Matryoshka 截断维度，`null` 使用模型默认（当前为 1024）|
+| `EMBEDDING_DIMENSIONS` | `null` | Matryoshka 截断维度，`null` 使用所选模型默认值|
 | `EMBEDDING_API_KEY` | — | Embedding API Key（必填） |
 | `EMBEDDING_BASE_URL` | `null` | 自定义 Embedding 接口 Base URL |
 | `QDRANT_HOST` | `localhost` | Qdrant 服务地址 |
@@ -851,6 +913,8 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | `RAG_SPECIAL_COLLECTION` | — | `special` 作用域 collection；留空时拒绝该 scope |
 | `RAG_THRESHOLD` | `0.85` | 全局 RAG 相似度阈值（Dense 路召回阶段） |
 | `RAG_TOP_K` | `3` | 全局 RAG Top-K |
+| `RAG_ASYNC_ENABLED` | `true` | 是否允许后台导入 |
+| `RAG_ASYNC_ROW_THRESHOLD` | `5000` | 自动模式的异步导入行数阈值 |
 | `RAG_DENSE_PREFETCH` | `20` | Dense 路送入 RRF 的候选数 |
 | `RAG_SPARSE_PREFETCH` | `20` | BM25 路送入 RRF 的候选数 |
 | `BATCH_SIZE` | `50` | 全局默认批次大小 |
@@ -861,6 +925,7 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | `CLUSTER_MIN_COVERAGE` | `0.5` | 公共前后缀覆盖率门槛（细筛） |
 | `CLUSTER_MAX_GROUP_SIZE` | `10` | 单次整组 LLM 调用最大句数 |
 | `WEB_SEARCH_ENABLED` | `false` | 全局 Web Search 开关 |
+| `WEB_SEARCH_DENSE_THRESHOLD` | `0.6` | 外搜时判断稠密检索弱召回的阈值 |
 | `BOCHA_API_KEY` | — | Bocha API key；不配置时薄接口返回 503 |
 | `BOCHA_ENDPOINT` | `https://api.bocha.cn/v1/web-search` | Bocha 上游地址 |
 | `BOCHA_TIMEOUT` | `8.0` | 单次上游超时秒数 |

@@ -187,3 +187,65 @@ async def test_corpus_upload_accepts_tmx_and_threads_language_pair():
 
     assert excinfo.value.status_code == 400
     assert ".tmx" in excinfo.value.detail
+
+
+@pytest.mark.parametrize("xmlns", ["", ' xmlns="urn:tmx:example"'])
+def test_tmx_only_imports_segments_never_tuv_notes_or_properties(xmlns):
+    raw = f"""<tmx{xmlns}><header srclang="zh"/><body>
+        <tu>
+          <tuv xml:lang="zh"><prop type="project">Private project</prop>
+            <seg>奖励 <ph equiv-text="{{n}}"/></seg>
+          </tuv>
+          <tuv xml:lang="en"><note>Do not publish</note><seg>Reward <ph equiv-text="{{n}}"/></seg></tuv>
+        </tu>
+        <tu><tuv xml:lang="zh"><seg>月</seg></tuv><tuv xml:lang="en"><note>Old</note><seg/></tuv></tu>
+        <tu><tuv xml:lang="zh"><prop type="owner">Hidden</prop></tuv><tuv xml:lang="en"><seg>Old</seg></tuv></tu>
+    </body></tmx>""".encode()
+    assert parse_corpus_bytes(raw, "notes.tmx") == [{"source": "奖励 {n}", "target": "Reward {n}"}]
+
+
+def test_tmx_resolves_per_unit_or_universal_source_before_falling_back_to_document_order():
+    data = b"""<tmx><header srclang="*all*"/><body>
+        <tu srclang="en"><tuv xml:lang="de"><seg>Mond</seg></tuv><tuv xml:lang="en"><seg>Moon</seg></tuv></tu>
+        <tu srclang="DE"><tuv xml:lang="en"><seg>Star</seg></tuv><tuv xml:lang="de"><seg>Stern</seg></tuv></tu>
+        <tu><tuv xml:lang="de"><seg>Himmel</seg></tuv><tuv xml:lang="en"><seg>Sky</seg></tuv></tu>
+    </body></tmx>"""
+    assert parse_corpus_bytes(data, "memory.tmx") == [
+        {"source": "Moon", "target": "Mond"}, {"source": "Stern", "target": "Star"},
+        {"source": "Himmel", "target": "Sky"},
+    ]
+    assert parse_corpus_bytes(data, "memory.tmx", source_lang="en", target_lang="de") == [
+        {"source": "Moon", "target": "Mond"}, {"source": "Star", "target": "Stern"},
+        {"source": "Sky", "target": "Himmel"},
+    ]
+    assert parse_corpus_bytes(data.replace(b"*all*", b"en"), "memory.tmx")[1]["source"] == "Stern"
+
+
+def test_tmx_fallback_prefers_a_different_language_and_never_guesses_another_region():
+    data = build_tmx([
+        [("en-GB", "Colour"), ("en-US", "Color"), ("fr", "Couleur")],
+        [("en-GB", "Honour"), ("en-US", "Honor")],
+    ], srclang="en-GB")
+    assert parse_corpus_bytes(data, "example.tmx") == [{"source": "Colour", "target": "Couleur"}]
+    assert parse_corpus_bytes(data, "example.tmx", source_lang="en-GB", target_lang="en-US") == [
+        {"source": "Colour", "target": "Color"}, {"source": "Honour", "target": "Honor"},
+    ]
+
+
+@pytest.mark.parametrize("container", [
+    "<not-tmx><body>{unit}</body></not-tmx>", "<tmx><header>{unit}</header></tmx>",
+    "<tmx><body>{unit}</body><body>{unit}</body></tmx>",
+])
+def test_tmx_rejects_unrelated_xml_or_ambiguous_bodies(container):
+    unit = '<tu><tuv lang="en"><seg>Moon</seg></tuv><tuv lang="de"><seg>Mond</seg></tuv></tu>'
+    with pytest.raises(CorpusParseError):
+        parse_corpus_bytes(container.format(unit=unit).encode(), "wrong.tmx")
+
+
+def test_tmx_does_not_import_header_examples_or_concatenate_multiple_segments():
+    unit = '<tu><tuv lang="en"><seg>Moon</seg></tuv><tuv lang="de"><seg>Mond</seg></tuv></tu>'
+    raw = f'<tmx><header>{unit}</header><body>{unit}</body></tmx>'
+    assert parse_corpus_bytes(raw.encode(), "example.tmx") == [{"source": "Moon", "target": "Mond"}]
+    malformed = unit.replace("<seg>Mond</seg>", "<seg>Mond</seg><seg>Stern</seg>")
+    with pytest.raises(CorpusParseError):
+        parse_corpus_bytes(f"<tmx><body>{malformed}</body></tmx>".encode(), "malformed.tmx")

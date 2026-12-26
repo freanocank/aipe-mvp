@@ -1,192 +1,181 @@
 """文件解析工具：术语表 / 双语语料 / 文本输入。
 
-术语表（本期实现）：支持 .xlsx / .xls / .csv，固定两列 `中文` 和 `英语`，
-也兼容常见英文别名（source / target / zh / en 等），可选 `category` / `notes` 列。
+术语表支持 .xlsx / .xls / .csv，按所选语言对或 source/target 表头识别列。
+可选 category / notes，工作簿默认按顺序读取可见工作表。
 """
 
 from __future__ import annotations
 
 import io
+import math
+import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 from zipfile import BadZipFile, ZipFile
 
 import pandas as pd
 
 from app.config import get_settings
 from app.errors import StyleGuideError, TerminologyError
+from app.utils import glossary_import
+from app.utils.glossary_import import language as header_language
+from app.utils.text_utils import read_strict_json
 
-_SOURCE_ALIASES = {"中文", "原文", "source", "src", "zh", "zh_cn", "chinese"}
 _TARGET_ALIASES = {"英语", "英文", "译文", "target", "tgt", "en", "english"}
-_CATEGORY_ALIASES = {"category", "类型", "分类"}
-_NOTES_ALIASES = {"notes", "note", "备注", "说明"}
-_CONTENT_TYPE_ALIASES = {"content_type", "文本类型", "类型", "type", "category", "分类"}
-_DIALOG_ID_ALIASES = {"id", "dialog_id", "对话id", "对话编号", "dialogue_id"}
-_SPEAKER_ALIASES = {
-    "说话人",
-    "speaker",
-    "speaker_id",
-    "角色",
-    "角色信息 无需本地化",
-    "name",
-    "character",
-    "actor",
-}
-_TIME_ALIASES = {"time", "时间", "时刻", "timestamp", "t"}
-_ADDRESSEE_ALIASES = {"addressee", "addressee_id", "addressee_ids", "受话人", "对话对象"}
-_SCENE_ID_ALIASES = {"scene_id", "scene id", "场景id", "场景编号"}
-_RELATIONSHIP_STAGE_ALIASES = {"relationship_stage", "relationship stage", "关系阶段"}
-_SCENE_TONE_ALIASES = {"scene_tone", "scene tone", "场景语气", "情绪语气"}
-_CONTEXT_NOTE_ALIASES = {
-    "context_note",
-    "context note",
-    "上下文备注",
-    "语境备注",
-    "参考信息",
+# Explicit schema names take precedence over legacy aliases in every file format.
+_TEXT_COLUMNS = {
+    "content_type": ("content_type", "文本类型", "类型", "type", "category", "分类"),
+    "protected_tokens": ("protected_tokens", "受保护变量", "保护标记"),
+    "dialog_id": ("dialog_id", "dialogue_id", "对话id", "对话编号", "id"),
+    "speaker": (
+        "speaker", "说话人", "speaker_id", "角色", "角色信息_无需本地化",
+        "character", "actor", "name",
+    ),
+    "time": ("time", "时间", "时刻", "timestamp", "t"),
+    "addressee": ("addressee", "addressee_id", "addressee_ids", "受话人", "对话对象"),
+    "scene_id": ("scene_id", "场景id", "场景编号"),
+    "relationship_stage": ("relationship_stage", "关系阶段"),
+    "scene_tone": ("scene_tone", "场景语气", "情绪语气"),
+    "context_note": ("context_note", "上下文备注", "语境备注", "参考信息"),
 }
 
 
-def parse_terminology_file(path: str | Path) -> list[dict]:
-    """解析术语表文件，返回 ``[{source, target, category?, notes?}]``。
-
-    - 自动忽略空白行
-    - 自动去除前后空格
-    - 完全相同 (source, target) 的行只保留首次出现；
-      同一 source 的不同译法全部保留（语境不同译法可以不同）
-    """
-    p = Path(path)
-    if not p.exists():
-        raise TerminologyError(f"文件不存在: {p}")
-
-    suffix = p.suffix.lower()
-    try:
-        if suffix in {".xlsx", ".xls"}:
-            sheets = pd.read_excel(p, dtype=str, sheet_name=None)
-            return _normalize_terminology_sheets(sheets)
-        elif suffix == ".csv":
-            df = pd.read_csv(p, dtype=str)
-        else:
-            raise TerminologyError(f"不支持的术语表格式: {suffix}（仅支持 .xlsx/.xls/.csv）")
-    except TerminologyError:
-        raise
-    except Exception as exc:  # pandas/openpyxl 抛出的解析异常统一包装
-        raise TerminologyError(f"术语表解析失败: {exc}") from exc
-
-    return _normalize_terminology_df(df)
+_TERM_FIELDS = {
+    "category": ("category", "分类", "类型"),
+    "notes": ("notes", "note", "备注", "说明", "注释"),
+}
+_CORPUS_FIELDS = {
+    "context": ("context", "上下文", "场景", "scene", "note", "备注"),
+    "status": ("status", "审校状态", "reviewstatus", "状态", "state", "级别"),
+}
 
 
-def parse_terminology_bytes(data: bytes, filename: str) -> list[dict]:
-    """从内存字节解析术语表（用于上传接口，避免落盘）。"""
-    suffix = Path(filename).suffix.lower()
-    import io
-
-    try:
-        if suffix in {".xlsx", ".xls"}:
-            sheets = pd.read_excel(io.BytesIO(data), dtype=str, sheet_name=None)
-            return _normalize_terminology_sheets(sheets)
-        elif suffix == ".csv":
-            df = pd.read_csv(io.BytesIO(data), dtype=str)
-        else:
-            raise TerminologyError(f"不支持的术语表格式: {suffix}（仅支持 .xlsx/.xls/.csv）")
-    except TerminologyError:
-        raise
-    except Exception as exc:
-        raise TerminologyError(f"术语表解析失败: {exc}") from exc
-
-    return _normalize_terminology_df(df)
+def _protected_tokens(value) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        value = read_strict_json(value)
+    if not isinstance(value, list) or any(not isinstance(t, str) or not t.strip() for t in value):
+        raise ValueError("protected_tokens 必须是由非空字符串组成的数组")
+    return value
 
 
-def _normalize_terminology_sheets(sheets: dict[str, pd.DataFrame]) -> list[dict]:
-    entries: list[dict] = []
-    seen_sources: set[str] = set()
-    multi_sheet = len(sheets) > 1
+def _paired_columns(
+    headers: Iterable,
+    source_lang: str,
+    target_lang: str,
+    extras: dict[str, tuple[str, ...]],
+    *,
+    positional: bool,
+) -> dict[str, int]:
+    """Never fill a missing half of a named pair with an arbitrary column."""
+    raw_headers = [_clean(v) for v in headers]
+    names = [glossary_import.header(v) for v in raw_headers]
+    langs = [header_language(v) for v in raw_headers]
+    roles = [glossary_import.column_role(name) for name in names]
 
-    for sheet_name, df in sheets.items():
-        if df.empty:
+    def select(aliases: set[str], code: str, role: str) -> int | None:
+        indices = [i for i, name in enumerate(names) if name in aliases]
+        if not indices:
+            indices = [i for i, lang in enumerate(langs) if lang == code and roles[i] in (None, role)]
+        if len(indices) > 1:
+            raise ValueError(f"有多个 {code} 列，无法确定语言对")
+        return indices[0] if indices else None
+
+    src = select(glossary_import.SOURCE, source_lang, 'source')
+    tgt = select(glossary_import.TARGET, target_lang, 'target')
+    if src is None and tgt is None:
+        # Compatibility for historical two-column files with custom headings.
+        metadata = {v for group in (_TERM_FIELDS, _CORPUS_FIELDS) for aliases in group.values() for v in aliases}
+        if positional and len(names) >= 2 and not any(langs) and not any(roles) and not metadata.intersection(names[:2]):
+            src, tgt = 0, 1
+        elif not any(langs):
+            return {}
+    if src is None or tgt is None or src == tgt:
+        raise ValueError(f"缺少 {source_lang} 原文或 {target_lang} 译文列，请核对文件语言对")
+    return {"source": src, "target": tgt, **glossary_import.metadata_columns(names, extras)}
+
+
+def _paired_row(row: list | tuple, fields: dict[str, int]) -> dict[str, str] | None:
+    values = {}
+    for field, index in fields.items():
+        if index >= len(row):
             continue
-        if multi_sheet and not _has_named_term_columns(df.columns):
+        value = row[index]
+        if isinstance(value, (list, dict, bool)):
+            raise TypeError(f"{field} 必须是文本或数字")
+        if cleaned := _clean(value):
+            values[field] = cleaned
+    return values if "source" in values and "target" in values else None
+
+
+def _paired_tables(
+    data: bytes, filename: str, *, source_lang: str | None, target_lang: str | None,
+    terminology: bool,
+) -> list[dict]:
+    source, target = source_lang or "zh", target_lang or "en"
+    sheets = glossary_import.sheets(data, filename)
+    multiple = len(sheets) > 1
+    entries = []
+    seen: set[tuple] = set()
+    for name, rows in sheets.items():
+        populated = ((i, row) for i, row in enumerate(rows, 1) if any(row))
+        first = next(populated, None)
+        if first is None:
             continue
-        for entry in _normalize_terminology_df(df):
-            source = entry["source"]
-            if source in seen_sources:
+        _, headings = first
+        try:
+            fields = _paired_columns(
+                headings, source, target, _TERM_FIELDS if terminology else _CORPUS_FIELDS,
+                positional=not multiple,
+            )
+        except ValueError as exc:
+            raise ValueError(f"工作表「{name}」：{exc}") from exc
+        if not fields:
+            if multiple and sum(bool(cell) for cell in headings) < 2:
+                continue  # cover/instruction sheets
+            raise ValueError(f"工作表「{name}」缺少原文和译文列")
+        for number, row in populated:
+            if any(row[len(headings):]):
+                raise ValueError(f"工作表「{name}」第 {number} 行超出表头列数")
+            entry = _paired_row(row, fields)
+            if not entry:
                 continue
-            seen_sources.add(source)
-            if multi_sheet and not entry.get("category"):
-                entry["category"] = str(sheet_name).strip()
+            if terminology:
+                if multiple:
+                    entry.setdefault("category", name.strip())
+                key = tuple(entry.items())
+                if key in seen:
+                    continue
+                seen.add(key)
             entries.append(entry)
     return entries
 
 
-def _has_named_term_columns(columns: Iterable) -> bool:
-    normalized = {str(column).strip().lower() for column in columns}
-    return bool(normalized & _SOURCE_ALIASES) and bool(normalized & _TARGET_ALIASES)
+def parse_terminology_file(
+    path: str | Path, *, source_lang: str | None = None, target_lang: str | None = None,
+) -> list[dict]:
+    p = Path(path)
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        raise TerminologyError(f"无法读取术语表: {p}") from exc
+    return parse_terminology_bytes(data, p.name, source_lang=source_lang, target_lang=target_lang)
 
 
-def _normalize_terminology_df(df: pd.DataFrame) -> list[dict]:
-    if df.empty:
-        return []
-
-    col_map = _resolve_columns(df.columns)
-    src_col = col_map["source"]
-    tgt_col = col_map["target"]
-
-    entries: list[dict] = []
-    # 去重键是 (source, target) 而不是 source：同一原文在不同语境下可以有不同
-    # 译法，静默丢掉其中一条会让译员拿不到完整术语。完全重复的行仍然只保留一条。
-    seen_pairs: set[tuple[str, str]] = set()
-
-    for _, row in df.iterrows():
-        source = _clean(row.get(src_col))
-        target = _clean(row.get(tgt_col))
-        if not source or not target:
-            continue
-        pair = (source, target)
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
-
-        entry: dict = {"source": source, "target": target}
-        if cat_col := col_map.get("category"):
-            if v := _clean(row.get(cat_col)):
-                entry["category"] = v
-        if notes_col := col_map.get("notes"):
-            if v := _clean(row.get(notes_col)):
-                entry["notes"] = v
-        entries.append(entry)
-
-    return entries
-
-
-def _resolve_columns(columns: Iterable) -> dict[str, str]:
-    """根据列名别名解析出 source/target/category/notes 实际列名。"""
-    norm = {str(c).strip().lower(): str(c) for c in columns}
-
-    def find(aliases: set[str]) -> str | None:
-        for alias in aliases:
-            if alias.lower() in norm:
-                return norm[alias.lower()]
-        return None
-
-    src = find(_SOURCE_ALIASES)
-    tgt = find(_TARGET_ALIASES)
-
-    # 退化策略：若严格匹配未命中，按列序取前两列。
-    if src is None or tgt is None:
-        cols = list(columns)
-        if len(cols) < 2:
-            raise TerminologyError(
-                f"术语表至少需要 2 列（中文/英语），实际列: {cols}"
-            )
-        src = src or str(cols[0])
-        tgt = tgt or str(cols[1])
-
-    out: dict[str, str] = {"source": src, "target": tgt}
-    if cat := find(_CATEGORY_ALIASES):
-        out["category"] = cat
-    if notes := find(_NOTES_ALIASES):
-        out["notes"] = notes
-    return out
+def parse_terminology_bytes(
+    data: bytes, filename: str, *, source_lang: str | None = None, target_lang: str | None = None,
+) -> list[dict]:
+    """Keep unique source/target/context variants across visible workbook sheets."""
+    if Path(filename).suffix.lower() not in {".xlsx", ".xls", ".csv"}:
+        raise TerminologyError("不支持的术语表格式（仅支持 .xlsx/.xls/.csv）")
+    try:
+        return _paired_tables(
+            data, filename, source_lang=source_lang, target_lang=target_lang, terminology=True,
+        )
+    except (ValueError, TypeError) as exc:
+        raise TerminologyError(f"术语表解析失败: {exc}") from exc
 
 
 def _clean(value) -> str:
@@ -194,10 +183,7 @@ def _clean(value) -> str:
         return ""
     if isinstance(value, float) and pd.isna(value):
         return ""
-    s = str(value).strip()
-    if s.lower() == "nan":
-        return ""
-    return s
+    return str(value).strip()
 
 
 def parse_multilingual_terminology_bytes(data: bytes, filename: str, allowed_targets: Iterable[str], *, source_lang: str = "zh", default_target: str | None = None) -> list[dict]:
@@ -377,44 +363,19 @@ def parse_style_guide_bytes(data: bytes, filename: str) -> str:
     return _normalize_style_guide_text(text)
 
 
-_CORPUS_SOURCE_ALIASES = _SOURCE_ALIASES | {"原文"}
-_CORPUS_TARGET_ALIASES = _TARGET_ALIASES | {"译文"}
-_CORPUS_CONTEXT_ALIASES = {"context", "上下文", "场景", "scene", "note", "备注"}
-_CORPUS_STATUS_ALIASES = {"status", "状态", "审校状态", "review_status", "state", "级别"}
-
-
 class CorpusParseError(Exception):
     """双语语料解析失败。"""
 
 
-def parse_corpus_file(path: str | Path) -> list[dict]:
-    """解析双语语料文件 (xlsx/xls/csv/json/tmx)，返回 ``[{source, target, context?}]``。"""
+def parse_corpus_file(
+    path: str | Path, *, source_lang: str | None = None, target_lang: str | None = None,
+) -> list[dict]:
     p = Path(path)
-    if not p.exists():
-        raise CorpusParseError(f"文件不存在: {p}")
-    suffix = p.suffix.lower()
     try:
-        if suffix in {".xlsx", ".xls"}:
-            df = pd.read_excel(p, dtype=str)
-            return _normalize_corpus_df(df)
-        if suffix == ".csv":
-            df = pd.read_csv(p, dtype=str)
-            return _normalize_corpus_df(df)
-        if suffix == ".json":
-            import json
-
-            data = json.loads(p.read_text(encoding="utf-8"))
-            return _normalize_corpus_list(data)
-        if suffix == ".tmx":
-            return _parse_tmx_bytes(p.read_bytes())
-    except CorpusParseError:
-        raise
-    except Exception as exc:
-        raise CorpusParseError(f"语料解析失败: {exc}") from exc
-
-    raise CorpusParseError(
-        f"不支持的语料格式: {suffix}（仅支持 .xlsx/.xls/.csv/.json/.tmx）"
-    )
+        data = p.read_bytes()
+    except OSError as exc:
+        raise CorpusParseError(f"无法读取语料: {p}") from exc
+    return parse_corpus_bytes(data, p.name, source_lang=source_lang, target_lang=target_lang)
 
 
 def parse_corpus_bytes(
@@ -426,23 +387,18 @@ def parse_corpus_bytes(
 ) -> list[dict]:
     """从内存字节解析双语语料（上传接口用）。
 
-    ``.tmx`` 按 ``<tu>`` / ``<tuv xml:lang>`` 选取源/目标语言变体：``source_lang`` /
-    ``target_lang`` 或 ``<header srclang>`` 命中对应变体时使用该语言对，命中不到则
-    跳过该 ``<tu>``（避免猜错语向）；完全没有语言线索时按文档顺序取前两个变体。
+    TMX 使用调用方指定的语言对，省略时依次参考单元和文件头。
+    没有指定译文语种时按文档顺序选取另一语言，跳过缺少有效语言对的单元。
     """
     suffix = Path(filename).suffix.lower()
-    import json
-
     try:
-        if suffix in {".xlsx", ".xls"}:
-            df = pd.read_excel(io.BytesIO(data), dtype=str)
-            return _normalize_corpus_df(df)
-        if suffix == ".csv":
-            df = pd.read_csv(io.BytesIO(data), dtype=str)
-            return _normalize_corpus_df(df)
+        if suffix in {".xlsx", ".xls", ".csv"}:
+            return _paired_tables(
+                data, filename, source_lang=source_lang, target_lang=target_lang, terminology=False,
+            )
         if suffix == ".json":
-            obj = json.loads(data.decode("utf-8-sig"))
-            return _normalize_corpus_list(obj)
+            obj = read_strict_json(data.decode("utf-8-sig"))
+            return _normalize_corpus_list(obj, source_lang or "zh", target_lang or "en")
         if suffix == ".tmx":
             return _parse_tmx_bytes(
                 data,
@@ -491,7 +447,12 @@ def _tmx_variants(tu) -> list[tuple[str, str]]:
         if _local_name(tuv.tag) != "tuv":
             continue
         lang = _normalize_lang(tuv.get(_XML_LANG_ATTR) or tuv.get("lang"))
-        text = _inline_text(tuv).strip()
+        segments = [node for node in tuv if _local_name(node.tag) == "seg"]
+        if len(segments) > 1:
+            raise CorpusParseError("TMX 语言变体含多个 seg，无法对应原文与译文")
+        # A TUV also contains translator notes and properties. Only its SEG
+        # is translation content, even if the segment itself is empty.
+        text = _inline_text(segments[0]).strip() if segments else ""
         if lang and text:
             variants.append((lang, text))
     return variants
@@ -504,8 +465,7 @@ def _select_tmx_pair(
 ) -> tuple[str, str] | None:
     """选出一条 ``(source, target)``；没有可用语言对时返回 None（跳过该 tu）。
 
-    有 hint（调用方语言对或 ``<header srclang>``）时必须匹配到对应变体，否则
-    宁可跳过也不猜错语向；完全没有 hint 时按 TMX 文档顺序取前两个变体。
+    调用方语言对优先于 TU 和文件头。缺少译文语种时按文档顺序选用首个不同语言。
     """
     if len(variants) < 2:
         return None
@@ -514,28 +474,25 @@ def _select_tmx_pair(
     if source_variant is None:
         if source_hint:
             return None
-        source_variant = remaining.pop(0)
-    else:
-        remaining.remove(source_variant)
+        source_variant = next(
+            (variant for variant in remaining if variant[0].split("-")[0] != target_hint.split("-")[0]),
+            None,
+        )
+        if source_variant is None:
+            return None
+    remaining.remove(source_variant)
 
     target_variant = _pick_variant(remaining, target_hint)
     if target_variant is None:
         if target_hint:
             return None
         target_variant = next(
-            (variant for variant in remaining if variant[0] != source_variant[0]),
+            (variant for variant in remaining if variant[0].split("-")[0] != source_variant[0].split("-")[0]),
             None,
         )
     if target_variant is None:
         return None
     return source_variant[1], target_variant[1]
-
-
-def _tmx_header_source_lang(root) -> str:
-    for element in root.iter():
-        if _local_name(element.tag) == "header":
-            return element.get("srclang") or ""
-    return ""
 
 
 def _parse_tmx_bytes(
@@ -557,14 +514,20 @@ def _parse_tmx_bytes(
     except ET.ParseError as exc:
         raise CorpusParseError(f"TMX 文件无法解析，请确认文件未损坏: {exc}") from exc
 
-    header_source = _normalize_lang(_tmx_header_source_lang(root))
-    source_hint = _normalize_lang(source_lang) or header_source
+    bodies = [element for element in root if _local_name(element.tag) == "body"]
+    headers = [element for element in root if _local_name(element.tag) == "header"]
+    if _local_name(root.tag) != "tmx" or len(bodies) != 1 or len(headers) > 1:
+        raise CorpusParseError("TMX 必须包含唯一的 body，且最多只能有一个 header")
+    header_source = _normalize_lang(headers[0].get("srclang")) if headers else ""
+    explicit_source = _normalize_lang(source_lang)
     target_hint = _normalize_lang(target_lang)
 
     entries: list[dict] = []
-    for tu in root.iter():
+    for tu in bodies[0]:
         if _local_name(tu.tag) != "tu":
             continue
+        language = explicit_source or _normalize_lang(tu.get("srclang")) or header_source
+        source_hint = "" if language == "*all*" else language
         pair = _select_tmx_pair(_tmx_variants(tu), source_hint, target_hint)
         if pair is None:
             continue
@@ -572,93 +535,26 @@ def _parse_tmx_bytes(
     return entries
 
 
-def _normalize_corpus_df(df: pd.DataFrame) -> list[dict]:
-    if df.empty:
-        return []
-    col_map = _resolve_corpus_columns(df.columns)
-    src_col, tgt_col = col_map["source"], col_map["target"]
-    ctx_col = col_map.get("context")
-    status_col = col_map.get("status")
-
-    out: list[dict] = []
-    for _, row in df.iterrows():
-        src = _clean(row.get(src_col))
-        tgt = _clean(row.get(tgt_col))
-        if not src or not tgt:
-            continue
-        entry: dict = {"source": src, "target": tgt}
-        if ctx_col:
-            ctx = _clean(row.get(ctx_col))
-            if ctx:
-                entry["context"] = ctx
-        if status_col:
-            st = _clean(row.get(status_col))
-            if st:
-                entry["status"] = st
-        out.append(entry)
-    return out
-
-
-def _normalize_corpus_list(obj) -> list[dict]:
+def _normalize_corpus_list(obj, source_lang: str, target_lang: str) -> list[dict]:
     if not isinstance(obj, list):
-        raise CorpusParseError("JSON 语料必须是数组：[{source, target, context?}, ...]")
-    src_lc = {a.lower() for a in _CORPUS_SOURCE_ALIASES}
-    tgt_lc = {a.lower() for a in _CORPUS_TARGET_ALIASES}
-    ctx_lc = {a.lower() for a in _CORPUS_CONTEXT_ALIASES}
-    status_lc = {a.lower() for a in _CORPUS_STATUS_ALIASES}
-    out: list[dict] = []
-    for item in obj:
+        raise CorpusParseError("JSON 语料必须是数组")
+    out = []
+    previous_keys = None
+    for number, item in enumerate(obj, 1):
         if not isinstance(item, dict):
-            continue
-        src = ""
-        tgt = ""
-        ctx: str | None = None
-        st: str | None = None
-        for key in item.keys():
-            kl = str(key).strip().lower()
-            if not src and kl in src_lc:
-                src = _clean(item[key])
-            elif not tgt and kl in tgt_lc:
-                tgt = _clean(item[key])
-            elif ctx is None and kl in ctx_lc:
-                v = _clean(item[key])
-                ctx = v or None
-            elif st is None and kl in status_lc:
-                v = _clean(item[key])
-                st = v or None
-        if not src or not tgt:
-            continue
-        entry: dict = {"source": src, "target": tgt}
-        if ctx:
-            entry["context"] = ctx
-        if st:
-            entry["status"] = st
-        out.append(entry)
-    return out
-
-
-def _resolve_corpus_columns(columns: Iterable) -> dict[str, str]:
-    norm = {str(c).strip().lower(): str(c) for c in columns}
-
-    def find(aliases: set[str]) -> str | None:
-        for alias in aliases:
-            if alias.lower() in norm:
-                return norm[alias.lower()]
-        return None
-
-    src = find(_CORPUS_SOURCE_ALIASES)
-    tgt = find(_CORPUS_TARGET_ALIASES)
-    if src is None or tgt is None:
-        cols = list(columns)
-        if len(cols) < 2:
-            raise CorpusParseError(f"语料文件至少需要 2 列（原文/译文），实际列: {cols}")
-        src = src or str(cols[0])
-        tgt = tgt or str(cols[1])
-    out: dict[str, str] = {"source": src, "target": tgt}
-    if ctx := find(_CORPUS_CONTEXT_ALIASES):
-        out["context"] = ctx
-    if st := find(_CORPUS_STATUS_ALIASES):
-        out["status"] = st
+            raise CorpusParseError(f"JSON 第 {number} 行须为语料对象")
+        try:
+            keys = tuple(item)
+            if keys != previous_keys:
+                fields = _paired_columns(keys, source_lang, target_lang, _CORPUS_FIELDS, positional=False)
+                previous_keys = keys
+            if not fields:
+                raise ValueError("缺少原文或译文")
+            entry = _paired_row(tuple(item.values()), fields)
+        except (TypeError, ValueError) as exc:
+            raise CorpusParseError(f"JSON 第 {number} 行：{exc}") from exc
+        if entry:
+            out.append(entry)
     return out
 
 
@@ -666,12 +562,13 @@ def parse_text_file(
     path: str | Path,
     *,
     content_scope: dict | None = None,
+    source_lang: str = "zh",
 ) -> list[dict]:
     """从磁盘读取待翻译文本，返回 ``[{source, content_type}, ...]``。"""
     p = Path(path)
     if not p.exists():
         raise ValueError(f"文件不存在: {p}")
-    return parse_text_bytes(p.read_bytes(), p.name, content_scope=content_scope)
+    return parse_text_bytes(p.read_bytes(), p.name, content_scope=content_scope, source_lang=source_lang)
 
 
 def parse_text_bytes(
@@ -680,6 +577,7 @@ def parse_text_bytes(
     *,
     content_scope: dict | None = None,
     source_lang: str = "zh",
+    infer_dialog: bool = False,
 ) -> list[dict]:
     """从内存字节解析待翻译文本（上传接口用）。
 
@@ -692,6 +590,8 @@ def parse_text_bytes(
     返回 ``[{source: str, content_type: str | None}, ...]``。
     """
     suffix = Path(filename).suffix.lower()
+    if suffix in {".csv", ".txt"} and b"\0" in data:
+        raise ValueError("文件含空字符，请另存为 UTF-8 文本")
     if suffix == ".txt":
         try:
             text = data.decode("utf-8-sig")
@@ -701,86 +601,71 @@ def parse_text_bytes(
         return [{"source": line, "content_type": None} for line in lines]
 
     if suffix == ".csv":
-        import io
-
         try:
-            df = pd.read_csv(io.BytesIO(data), dtype=str)
+            df = pd.read_csv(io.BytesIO(data), header=None, dtype=str, keep_default_na=False)
         except Exception as exc:
             raise ValueError(f"CSV 解析失败: {exc}") from exc
-        return _extract_source_with_type(df)
+        return _extract_source_with_type(df, source_lang, infer_dialog=infer_dialog)
 
     if suffix in {".xlsx", ".xls"}:
-        import io
-
         workbook_layout = (
             content_scope.get("workbook_layout")
             if isinstance(content_scope, dict)
             else None
         )
-        if isinstance(workbook_layout, dict):
+        if workbook_layout is not None:
+            if not isinstance(workbook_layout, dict):
+                raise ValueError("project workbook_layout 必须是对象")
             return _extract_profile_workbook(data, workbook_layout)
-        if suffix == ".xlsx":
-            return _visible_translation_sheets(data, source_lang)
-        try:
-            df = pd.read_excel(io.BytesIO(data), dtype=str)
-        except Exception as exc:
-            raise ValueError(f"Excel 解析失败: {exc}") from exc
-        return _extract_source_with_type(df)
+        return _visible_translation_sheets(data, source_lang, infer_dialog)
 
     if suffix == ".json":
-        import json
-
         try:
-            obj = json.loads(data.decode("utf-8-sig"))
+            obj = read_strict_json(data.decode("utf-8-sig"))
         except Exception as exc:
             raise ValueError(f"JSON 解析失败: {exc}") from exc
-        return _extract_source_from_json(obj)
+        if not isinstance(obj, list):
+            raise ValueError("JSON 输入必须是字符串数组或含 source 的对象数组")
+        return _extract_source_from_json(obj, source_lang, infer_dialog)
 
     raise ValueError(
         f"不支持的待译文件格式: {suffix}（仅支持 .txt/.csv/.xlsx/.xls/.json）"
     )
 
 
-def _visible_translation_sheets(data: bytes, source_lang: str) -> list[dict]:
-    """Parse visible XLSX sheets in tab order, keeping custom layouts separate."""
+def _visible_translation_sheets(data: bytes, source_lang: str, infer_dialog: bool) -> list[dict]:
+    """Parse visible Excel sheets in tab order, keeping custom layouts separate."""
     try:
-        workbook = pd.ExcelFile(io.BytesIO(data), engine="openpyxl")
+        workbook = pd.ExcelFile(io.BytesIO(data))
     except Exception as exc:
         raise ValueError(f"Excel 解析失败: {exc}") from exc
 
     rows = []
-    with workbook:
-        visible = [sheet.title for sheet in workbook.book.worksheets if sheet.sheet_state == "visible"]
+    with workbook as book:
+        visible = glossary_import.visible_sheet_names(book)
         for title in visible:
             try:
-                frame = workbook.parse(title, header=None, dtype=str, keep_default_na=False)
+                frame = book.parse(title, header=None, dtype=str, keep_default_na=False)
                 frame = frame.replace(r"^\s*$", None, regex=True).dropna(how="all")
                 if frame.empty:
                     continue
-                headers = [str(value or "").strip().lower().replace(" ", "_") for value in frame.iloc[0]]
-                aliases = ["source", "source_text", "src", "原文", "源文", "待译文本", "text", source_lang]
-                if source_lang == "zh":
-                    aliases.extend(["中文", "zh_cn", "zh-cn", "zh_hans", "zh-hans", "chinese"])
-                elif source_lang == "en":
-                    aliases.extend(["英文", "英语", "en_us", "en-us", "en_gb", "en-gb", "english"])
-                index = next((headers.index(alias) for alias in aliases if alias in headers), None)
-                if index is None:
-                    if len(visible) > 1:
-                        raise ValueError(f"缺少原文列，请使用 source 或 {source_lang}")
-                    index = 0  # Legacy single-sheet inputs may have a custom column title.
-                body = frame.iloc[1:].copy()
-                # Keep only the first occurrence of each header, avoiding duplicate Series.
-                headers[index] = "source"
-                body.columns = headers
-                rows.extend(_extract_source_with_type(body.loc[:, ~body.columns.duplicated()]))
+                rows.extend(_extract_source_with_type(
+                    frame, source_lang, allow_positional=len(visible) == 1, infer_dialog=infer_dialog,
+                ))
             except Exception as exc:
                 raise ValueError(f"工作表「{title}」：{exc}") from exc
     return rows
 
 
-def _extract_profile_workbook(data: bytes, layout: dict) -> list[dict]:
-    import io
+def _worksheet_row(value) -> int:
+    if isinstance(value, str) and value.strip().isdecimal():
+        return int(value)
+    if type(value) is not int:
+        raise ValueError("Excel 行号必须为整数")
+    return value
 
+
+def _extract_profile_workbook(data: bytes, layout: dict) -> list[dict]:
     sheet = str(layout.get("sheet") or "").strip()
     sections = layout.get("sections")
     if not sheet or not isinstance(sections, list) or not sections:
@@ -791,25 +676,31 @@ def _extract_profile_workbook(data: bytes, layout: dict) -> list[dict]:
             sheet_name=sheet,
             header=None,
             dtype=object,
+            keep_default_na=False,
         )
     except Exception as exc:
         raise ValueError(f"Excel project layout 解析失败: {exc}") from exc
 
     out: list[dict] = []
+    if not all(isinstance(section, dict) for section in sections):
+        raise ValueError("project workbook_layout.sections 必须是对象数组")
     for section in sections:
-        if not isinstance(section, dict):
-            raise ValueError("project workbook_layout.sections 必须是对象数组")
         section_id = str(section.get("id") or "unnamed")
         try:
-            row_start = int(section["row_start"])
-            row_end = int(section.get("row_end", row_start))
+            row_start = _worksheet_row(section["row_start"])
+            row_end = _worksheet_row(section.get("row_end", row_start))
             source_index = _excel_column_index(section["source_column"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"project workbook section 非法: {section_id}: {exc}") from exc
         if row_start < 1 or row_end < row_start:
             raise ValueError(f"project workbook section 行范围非法: {section_id}")
 
-        for row_number in range(row_start, row_end + 1):
+        if source_index >= len(df.columns):
+            raise ValueError(f"project workbook section 原文列不存在: {section_id}")
+        if ("protected_tokens_column" in section
+                and _excel_column_index(section["protected_tokens_column"]) >= len(df.columns)):
+            raise ValueError(f"project workbook section protected_tokens 列不存在: {section_id}")
+        for row_number in range(row_start, min(row_end, len(df.index)) + 1):
             source = _clean(_workbook_cell(df, row_number, source_index))
             if not source:
                 continue
@@ -842,6 +733,10 @@ def _extract_profile_workbook(data: bytes, layout: dict) -> list[dict]:
                 cleaner = _clean_context_value if field_name == "addressee" else _clean
                 entry[field_name] = cleaner(value) or None
 
+            if "protected_tokens" in section or "protected_tokens_column" in section:
+                entry["protected_tokens"] = _protected_tokens(
+                    _section_context_value(df, row_number, section, "protected_tokens")
+                )
             if section.get("use_row_as_time") is True:
                 entry["time"] = float(row_number)
             elif "time" in section or "time_column" in section:
@@ -888,92 +783,108 @@ def _excel_column_index(value) -> int:
     return index - 1
 
 
-def _extract_source_with_type(df: pd.DataFrame) -> list[dict]:
-    """从 DataFrame 提取 source 列和可选的 content_type / 对话相关列。
+def _text_columns(
+    columns: Iterable, source_lang: str, *, allow_positional: bool = False, infer_dialog: bool = False
+) -> dict[str, int]:
+    """Select the same source and metadata for CSV, Excel and JSON object rows."""
+    headers = ["_".join(_clean(c).casefold().split()) for c in columns]
+    positions: dict[str, list[int]] = {}
+    for i, name in enumerate(headers):
+        positions.setdefault(name, []).append(i)
 
-    对话字段采用固定键名透传：``dialog_id`` / ``speaker`` / ``time`` / ``addressee`` /
-    ``scene_id`` / ``relationship_stage`` / ``scene_tone`` / ``context_note``。仅在源文件存在
-    对应列时附加，避免污染普通文本翻译路径的返回结构。
-    """
-    if df.empty:
-        return []
-    norm = {str(c).strip().lower(): str(c) for c in df.columns}
-
-    def _find(aliases: set[str]) -> str | None:
-        for alias in aliases:
-            if alias.lower() in norm:
-                return norm[alias.lower()]
+    def first(names: Iterable[str]) -> int | None:
+        for name in names:
+            if name in positions:
+                if len(positions[name]) != 1:
+                    raise ValueError(f"待译文件重复列名「{name}」，请保留一列")
+                return positions[name][0]
         return None
 
-    # 找 source 列
-    src_col = norm.get("source") or _find(_SOURCE_ALIASES) or str(df.columns[0])
+    source = first(("source", "source_text", "src", "原文", "源文", "待译文本"))
+    if source is None:
+        # A plain "id" usually means a row/dialog identifier. Prefer an unambiguous
+        # Indonesian label if one is present. Never consume the same column twice.
+        language_columns = {
+            name: header_language(name.replace("_", "-"))
+            for name in positions if glossary_import.column_role(name) != "target"
+        }
+        source = first(name for name, lang in language_columns.items() if lang == source_lang and name != "id")
+        if source is None:
+            source = first(("text", "id") if source_lang == "id" else ("text",))
+        if source is None:
+            # Keep historical custom first-column layouts, but don't translate an
+            # identifier or an existing target column under the wrong language.
+            reserved = {alias for aliases in _TEXT_COLUMNS.values() for alias in aliases}
+            if (
+                not allow_positional or not headers or headers[0] in reserved
+                or any(lang for name, lang in language_columns.items() if name != "id")
+                or any(name in _TARGET_ALIASES or glossary_import.column_role(name) is not None for name in headers)
+            ):
+                raise ValueError(f"缺少原文列，请使用 source 或 {source_lang}")
+            source = 0
+    fields = {"source": source}
+    for field, aliases in _TEXT_COLUMNS.items():
+        index = first(aliases)
+        if index is not None and index != source:
+            fields[field] = index
+    # A bare id is often a string key in a localization file. Only infer a
+    # dialogue from it when a second column provides dialogue context.
+    if (infer_dialog and "dialog_id" in fields and headers[fields["dialog_id"]] == "id"
+            and not (fields.keys() - {"source", "dialog_id", "content_type", "protected_tokens"})):
+        del fields["dialog_id"]
+    return fields
 
-    # 找 content_type 列
-    type_col = _find(_CONTENT_TYPE_ALIASES)
 
-    # 对话相关列（任一列存在即开启该字段透传）
-    id_col = _find(_DIALOG_ID_ALIASES)
-    speaker_col = _find(_SPEAKER_ALIASES)
-    time_col = _find(_TIME_ALIASES)
-    addressee_col = _find(_ADDRESSEE_ALIASES)
-    scene_id_col = _find(_SCENE_ID_ALIASES)
-    relationship_stage_col = _find(_RELATIONSHIP_STAGE_ALIASES)
-    scene_tone_col = _find(_SCENE_TONE_ALIASES)
-    context_note_col = _find(_CONTEXT_NOTE_ALIASES)
-
-    # content_type 别名与 dialog_id/speaker/time 在 type/category/name 上可能冲突；
-    # 若 type_col 与对话列指向同一物理列，content_type 让位，避免把"说话人"误读成
-    # 文本类型。
-    if type_col is not None and type_col in {
-        id_col,
-        speaker_col,
-        time_col,
-        addressee_col,
-        scene_id_col,
-        relationship_stage_col,
-        scene_tone_col,
-        context_note_col,
-    }:
-        type_col = None
-
-    out: list[dict] = []
-    for _, row in df.iterrows():
-        src = _clean(row.get(src_col))
-        if not src:
+def _text_row(values: tuple, fields: dict[str, int]) -> dict | None:
+    raw = values[fields["source"]]
+    if isinstance(raw, (list, dict, bool)):
+        raise TypeError("原文必须是文本或数字")
+    source = _clean(raw)
+    if not source:
+        return None
+    row = {"source": source, "content_type": None}
+    for name, index in fields.items():
+        if name == "source":
             continue
-        entry: dict = {"source": src, "content_type": None}
-        if type_col:
-            ct = _clean(row.get(type_col))
-            entry["content_type"] = ct or None
-        if id_col:
-            entry["dialog_id"] = _clean(row.get(id_col)) or None
-        if speaker_col:
-            entry["speaker"] = _clean(row.get(speaker_col)) or None
-        if time_col:
-            entry["time"] = _parse_time(row.get(time_col))
-        if addressee_col:
-            entry["addressee"] = _clean_context_value(row.get(addressee_col)) or None
-        if scene_id_col:
-            entry["scene_id"] = _clean(row.get(scene_id_col)) or None
-        if relationship_stage_col:
-            entry["relationship_stage"] = _clean(row.get(relationship_stage_col)) or None
-        if scene_tone_col:
-            entry["scene_tone"] = _clean(row.get(scene_tone_col)) or None
-        if context_note_col:
-            entry["context_note"] = _clean(row.get(context_note_col)) or None
-        out.append(entry)
-    return out
+        value = values[index]
+        if name == "protected_tokens":
+            row[name] = _protected_tokens(value)
+        elif isinstance(value, (bool, dict, list)) and not (
+            name == "addressee" and isinstance(value, list)
+            and all(not isinstance(v, (bool, dict, list)) for v in value)
+        ):
+            raise ValueError(f"{name} 必须是文本或数字")
+        elif name == "time":
+            row[name] = _parse_time(value)
+        else:
+            cleaner = _clean_context_value if name == "addressee" else _clean
+            row[name] = cleaner(value) or None
+    return row
+
+
+def _extract_source_with_type(
+    frame: pd.DataFrame, source_lang: str, *, allow_positional: bool = True, infer_dialog: bool = False
+) -> list[dict]:
+    # Read the header as data so pandas cannot silently rename duplicate columns
+    # or treat an extra field in the first data row as an index.
+    if frame.empty:
+        return []
+    rows = frame.itertuples(index=False, name=None)
+    fields = _text_columns(next(rows), source_lang, allow_positional=allow_positional, infer_dialog=infer_dialog)
+    return [item for row in rows if (item := _text_row(row, fields)) is not None]
 
 
 def _parse_time(value) -> float | None:
-    """尝试把单元格解析为浮点时刻；解析失败 / 缺失返回 None。"""
-    s = _clean(value)
-    if not s:
-        return None
+    """Convert Excel clocks and subtitle timestamps to seconds for dialog sorting."""
+    text = _clean(value)
+    clock = re.fullmatch(r"(\d{1,2}):([0-5]\d):([0-5]\d(?:[.,]\d+)?)", text)
+    if clock:
+        return int(clock[1]) * 3600 + int(clock[2]) * 60 + float(clock[3].replace(",", "."))
     try:
-        return float(s)
+        result = float(text)
     except (TypeError, ValueError):
         return None
+    return result if math.isfinite(result) else None
 
 
 def _clean_context_value(value) -> str:
@@ -982,103 +893,26 @@ def _clean_context_value(value) -> str:
     return _clean(value)
 
 
-def _extract_source_from_json(obj) -> list[dict]:
-    if not isinstance(obj, list):
-        raise ValueError("JSON 输入必须是数组：[\"...\"] 或 [{\"source\": \"...\"}, ...]")
-
-    src_lc = {a.lower() for a in _SOURCE_ALIASES}
-    ct_lc = {a.lower() for a in _CONTENT_TYPE_ALIASES}
-    id_lc = {a.lower() for a in _DIALOG_ID_ALIASES}
-    speaker_lc = {a.lower() for a in _SPEAKER_ALIASES}
-    time_lc = {a.lower() for a in _TIME_ALIASES}
-    addressee_lc = {a.lower() for a in _ADDRESSEE_ALIASES}
-    scene_id_lc = {a.lower() for a in _SCENE_ID_ALIASES}
-    relationship_stage_lc = {a.lower() for a in _RELATIONSHIP_STAGE_ALIASES}
-    scene_tone_lc = {a.lower() for a in _SCENE_TONE_ALIASES}
-    context_note_lc = {a.lower() for a in _CONTEXT_NOTE_ALIASES}
-    reserved_context_lc = (
-        id_lc
-        | speaker_lc
-        | time_lc
-        | addressee_lc
-        | scene_id_lc
-        | relationship_stage_lc
-        | scene_tone_lc
-        | context_note_lc
-    )
-
-    out: list[dict] = []
-    for item in obj:
+def _extract_source_from_json(obj: list, source_lang: str, infer_dialog: bool) -> list[dict]:
+    out = []
+    previous_keys = None
+    for number, item in enumerate(obj, 1):
         if isinstance(item, str):
-            s = item.strip()
-            if s:
-                out.append({"source": s, "content_type": None})
+            if item.strip():
+                out.append({"source": item.strip(), "content_type": None})
             continue
-        if not isinstance(item, dict):
-            continue
-        src: str | None = None
-        ct: str | None = None
-        did: str | None = None
-        speaker: str | None = None
-        ts: float | None = None
-        addressee: str | None = None
-        scene_id: str | None = None
-        relationship_stage: str | None = None
-        scene_tone: str | None = None
-        context_note: str | None = None
-        has_id = has_speaker = has_time = False
-        has_addressee = has_scene_id = has_relationship_stage = False
-        has_scene_tone = has_context_note = False
-        for key, value in item.items():
-            kl = str(key).strip().lower()
-            if src is None and kl in src_lc:
-                src = _clean(value)
-            elif ct is None and kl in ct_lc and kl not in reserved_context_lc:
-                ct = _clean(value)
-            elif kl in id_lc:
-                has_id = True
-                did = _clean(value) or None
-            elif kl in speaker_lc:
-                has_speaker = True
-                speaker = _clean(value) or None
-            elif kl in time_lc:
-                has_time = True
-                ts = _parse_time(value)
-            elif kl in addressee_lc:
-                has_addressee = True
-                addressee = _clean_context_value(value) or None
-            elif kl in scene_id_lc:
-                has_scene_id = True
-                scene_id = _clean(value) or None
-            elif kl in relationship_stage_lc:
-                has_relationship_stage = True
-                relationship_stage = _clean(value) or None
-            elif kl in scene_tone_lc:
-                has_scene_tone = True
-                scene_tone = _clean(value) or None
-            elif kl in context_note_lc:
-                has_context_note = True
-                context_note = _clean(value) or None
-        if not src:
-            continue
-        entry: dict = {"source": src, "content_type": ct or None}
-        if has_id:
-            entry["dialog_id"] = did
-        if has_speaker:
-            entry["speaker"] = speaker
-        if has_time:
-            entry["time"] = ts
-        if has_addressee:
-            entry["addressee"] = addressee
-        if has_scene_id:
-            entry["scene_id"] = scene_id
-        if has_relationship_stage:
-            entry["relationship_stage"] = relationship_stage
-        if has_scene_tone:
-            entry["scene_tone"] = scene_tone
-        if has_context_note:
-            entry["context_note"] = context_note
-        out.append(entry)
+        try:
+            if not isinstance(item, dict):
+                raise TypeError("必须是字符串或原文对象")
+            keys = tuple(item)
+            if keys != previous_keys:
+                fields = _text_columns(keys, source_lang, infer_dialog=infer_dialog)
+                previous_keys = keys
+            entry = _text_row(tuple(item.values()), fields)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"JSON 第 {number} 行：{exc}") from exc
+        if entry is not None:
+            out.append(entry)
     return out
 
 

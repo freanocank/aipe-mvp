@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 import logging
+from contextlib import aclosing
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
 from app.config import get_settings
+from app.dependencies import check_upload_fields
 from app.errors import StyleGuideError
 from app.schemas.editable_document import DocumentContentUpdate, EditableDocument
 from app.schemas.style_guide import (
@@ -17,6 +19,7 @@ from app.services.languages import LanguageContractError
 from app.services.project_service import (
     ProjectProfileError,
     ProjectResourceManager,
+    StyleGuideVersionConflict,
     get_project_resource_manager,
 )
 from app.services.style_guide_service import (
@@ -37,27 +40,22 @@ router = APIRouter(prefix="/style-guide", tags=["style-guide"])
 _PREVIEW_LEN = 500
 
 
-def _project_document(resources: ProjectResourceManager, project_id: str, target_lang: str | None) -> EditableDocument:
-    # Re-read persisted content so another save or upload cannot be hidden by cache.
-    profile = resources.registry.refresh(project_id)
-    resources.evict(profile)
-    service = resources.style_guide(project_id, target_lang=target_lang)
-    content = service.get_rules()
+def _document(service: StyleGuideService) -> EditableDocument:
     return EditableDocument(
         filename=str(service.info()["filename"] or "style_guide.md"),
-        content=content,
-        version=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        content=service.get_rules(),
+        version=service.version,
     )
 
 
 @router.get("/content", response_model=EditableDocument)
 async def get_style_guide_content(
-    project_id: str = Query(min_length=1),
-    resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    project_id: Annotated[str, Query(min_length=1)],
+    resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
     target_lang: str | None = None,
 ) -> EditableDocument:
     try:
-        return _project_document(resources, project_id, target_lang)
+        return _document(resources.style_guide(project_id, target_lang=target_lang))
     except LanguageContractError as exc:
         raise HTTPException(400, detail=exc.to_detail()) from exc
     except ProjectProfileError as exc:
@@ -67,17 +65,18 @@ async def get_style_guide_content(
 @router.put("/content", response_model=EditableDocument)
 async def save_style_guide_content(
     request: DocumentContentUpdate,
-    project_id: str = Query(min_length=1),
-    resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    project_id: Annotated[str, Query(min_length=1)],
+    resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
     target_lang: str | None = None,
 ) -> EditableDocument:
     try:
-        current = _project_document(resources, project_id, target_lang)
-        if current.version != request.version:
-            raise HTTPException(409, detail={"code": "document_version_conflict", "message": "文档已被其他人修改，请保留当前修改并重新打开最新版本"})
         content = parse_style_guide_bytes(request.content.encode("utf-8"), "style_guide.md")
-        resources.replace_style_guide(project_id, content, filename=current.filename, target_lang=target_lang)
-        return _project_document(resources, project_id, target_lang)
+        saved = resources.replace_style_guide(
+            project_id, content, target_lang=target_lang, expected_version=request.version,
+        )
+        return _document(saved)
+    except StyleGuideVersionConflict as exc:
+        raise HTTPException(409, detail={"code": "document_version_conflict", "message": str(exc)}) from exc
     except StyleGuideError as exc:
         raise HTTPException(400, detail={"code": "document_content_invalid", "message": str(exc)}) from exc
     except LanguageContractError as exc:
@@ -93,32 +92,35 @@ async def _describe_embedded_images(raw: bytes, filename: str) -> str:
         return ""
     try:
         images = extract_docx_images(raw)
-    except Exception:  # noqa: BLE001 - 识图属于增强能力，绝不阻断上传
+    except Exception:  # 保留文档正文，跳过无法提取的图片
+        logger.warning("提取风格指南图片失败", exc_info=True)
         return ""
     if not images:
         return ""
-    service = VisionService(get_settings())
     notes: list[str] = []
-    for index, (mime, payload) in enumerate(images, 1):
-        try:
-            described = await service.analyze_image_bytes(payload, mime=mime)
-        except Exception:  # noqa: BLE001
-            continue
-        if described:
-            notes.append(f"### 图 {index}\n{described}")
+    async with aclosing(VisionService(get_settings())) as service:
+        for index, (mime, payload) in enumerate(images, 1):
+            try:
+                described = await service.analyze_image_bytes(payload, mime=mime)
+            except (RuntimeError, OSError, ValueError) as exc:
+                logger.warning("风格指南图片分析失败 index=%d type=%s", index, type(exc).__name__)
+                continue
+            if described:
+                notes.append(f"### 图 {index}\n{described}")
     return "\n\n".join(notes)
 
 
 @router.post(
     "/upload",
+    dependencies=[Depends(check_upload_fields)],
     response_model=StyleGuideUploadResponse,
     summary="上传风格指南",
 )
 async def upload_style_guide(
-    file: UploadFile = File(..., description="风格指南文件，.txt / .md / .markdown / .docx"),
+    file: Annotated[UploadFile, File(description="风格指南文件，.txt / .md / .markdown / .docx")],
+    svc: Annotated[StyleGuideService, Depends(get_style_guide_service)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
     project_id: str | None = Query(None, description="项目档案 ID，如 wwm/zh-en；不填使用旧全局风格指南"),
-    svc: StyleGuideService = Depends(get_style_guide_service),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
     target_lang: str | None = None,
 ) -> StyleGuideUploadResponse:
     filename = file.filename or "style_guide"
@@ -169,10 +171,10 @@ async def upload_style_guide(
     summary="查询当前风格指南",
 )
 async def get_style_guide(
+    svc: Annotated[StyleGuideService, Depends(get_style_guide_service)],
+    project_resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
     full: bool = False,
     project_id: str | None = Query(None, description="项目档案 ID，如 wwm/zh-en；不填查询旧全局风格指南"),
-    svc: StyleGuideService = Depends(get_style_guide_service),
-    project_resources: ProjectResourceManager = Depends(get_project_resource_manager),
     target_lang: str | None = None,
 ) -> StyleGuideInfoResponse:
     try:

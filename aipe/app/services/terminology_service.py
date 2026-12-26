@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import re
+import unicodedata
+from dataclasses import dataclass, field
 
 from app.errors import TerminologyError
 from app.schemas.terminology import TermEntry
@@ -16,142 +17,162 @@ from app.schemas.terminology import TermEntry
 logger = logging.getLogger(__name__)
 
 
+def term_key(text: str) -> str:
+    """Use the same Unicode equivalence for matching, lookup and reporting."""
+    return unicodedata.normalize("NFC", text.strip()).casefold()
+
+
+@dataclass(frozen=True)
+class _TermIndex:
+    variants: dict[str, list[TermEntry]] = field(default_factory=dict)
+    lengths: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    candidates: tuple[TermEntry, ...] = ()
+    categories: dict[str, list[TermEntry]] = field(default_factory=dict)
+    duplicate_count: int = 0
+    digest: str | None = None
+
+
 class TerminologyService:
-    """全局单例，启动时按需 ``load`` 整张术语表。"""
+    """Build a new index off to the side, then publish it in one assignment."""
 
     def __init__(self) -> None:
-        self.digest: str | None = None
-        self.entries: list[TermEntry] = []
-        self.term_dict: dict[str, str] = {}
-        self.term_categories: dict[str, list[TermEntry]] = {}
-        self._entries_by_fold: dict[str, TermEntry] = {}
-        # 同一 source 的**全部**候选（跨术语表的重复不再被丢弃）。
-        self._variants_by_fold: dict[str, list[TermEntry]] = {}
-        self._pattern: re.Pattern[str] | None = None
-        self._duplicate_count: int = 0
+        self._index = _TermIndex()
+        self._pairs: dict[tuple[str, str], TerminologyService] = {}
 
-    # ---------- load ----------
+    def for_pair(self, source_lang: str | None, target_lang: str | None) -> TerminologyService:
+        """The legacy global API defaults to zh-en. Other pairs must not overwrite it."""
+        key = (source_lang or "zh", target_lang or "en")
+        if key == ("zh", "en"):
+            return self
+        if key not in self._pairs:
+            return self._pairs.setdefault(key, TerminologyService())
+        return self._pairs[key]
 
     def load(self, entries: list[TermEntry] | list[dict]) -> None:
-        """加载术语条目，并构建 Unicode 大小写不敏感的最长优先匹配器。
-
-        source 使用 ``casefold`` 去重。候选顺序与输入顺序无关，因此相同数据集
-        始终会选中同一条记录并产生同一匹配顺序。
-        """
-        candidates: list[TermEntry] = []
-        dup = 0
+        candidates = []
         for raw in entries:
             entry = raw if isinstance(raw, TermEntry) else TermEntry(**raw)
-            src = entry.source.strip()
-            tgt = entry.target.strip()
-            if not src or not tgt:
-                continue
-            candidates.append(entry.model_copy(update={"source": src, "target": tgt}))
+            src, tgt = unicodedata.normalize("NFC", entry.source.strip()), entry.target.strip()
+            if src and tgt:
+                candidates.append(entry.model_copy(update={"source": src, "target": tgt}))
+        candidates.sort(key=lambda e: (
+            -len(e.source), term_key(e.source), e.source, e.target.casefold(), e.target,
+            e.category or "", e.notes or "", e.table or "",
+        ))
 
-        candidates.sort(
-            key=lambda entry: (
-                -len(entry.source),
-                entry.source.casefold(),
-                entry.source,
-                entry.target.casefold(),
-                entry.target,
-                entry.category or "",
-                entry.notes or "",
-            )
-        )
-
-        # 同一 source 的多个译法全部保留：它们来自不同术语表，
-        # 语义上可能确实不同（"翻译可能不一样，用的位置不一样"）。
         variants: dict[str, list[TermEntry]] = {}
+        categories: dict[str, list[TermEntry]] = {}
+        spellings: dict[tuple, str] = {}
+        seen: set[tuple] = set()
         for entry in candidates:
-            choices = variants.setdefault(entry.source.casefold(), [])
-            # Legacy unlabelled rows differing only in case are duplicate keys.
-            # Named tables can intentionally supply different spellings and senses.
-            if choices and not entry.table and entry.source != choices[0].source and not choices[0].table:
+            key = term_key(entry.source)
+            # Preserve legacy case-insensitive spelling deduplication, but never
+            # discard a different category, note or named table with that spelling.
+            sense = (key, entry.category, entry.notes)
+            if not entry.table and spellings.setdefault(sense, entry.source) != entry.source:
                 continue
-            choices.append(entry)
+            identity = (entry.source, entry.target, entry.category, entry.notes, entry.table)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            variants.setdefault(key, []).append(entry)
+            if entry.category:
+                categories.setdefault(entry.category, []).append(entry)
 
-        normalized: list[TermEntry] = []
-        seen: set[str] = set()
-        for entry in candidates:
-            key = entry.source.casefold()
-            if key in seen:
-                dup += 1
-                continue
-            seen.add(key)
-            normalized.append(entry)
-        # Hash all variants once at load time, including category, notes and provenance.
+        lengths: dict[str, set[int]] = {}
+        for key in variants:
+            lengths.setdefault(key[0], set()).add(len(key))
+        choices = tuple(item for group in variants.values() for item in group)
         digest = hashlib.sha256()
-        for choices in variants.values():
-            for choice in choices:
-                digest.update(choice.model_dump_json().encode())
-        self.digest = digest.hexdigest() if variants else None
-        self._variants_by_fold = variants
-
-        self.entries = normalized
-        self.term_dict = {e.source: e.target for e in normalized}
-        self._entries_by_fold = {e.source.casefold(): e for e in normalized}
-        self.term_categories = {}
-        for e in normalized:
-            if e.category:
-                self.term_categories.setdefault(e.category, []).append(e)
-
-        if normalized:
-            self._pattern = re.compile(
-                "|".join(re.escape(e.source) for e in normalized),
-                re.IGNORECASE,
-            )
-        else:
-            self._pattern = None
-        self._duplicate_count = dup
-
-        logger.info(
-            "术语表加载完成: total=%d, duplicates_skipped=%d, categories=%d",
-            len(normalized),
-            dup,
-            len(self.term_categories),
+        for choice in choices:
+            digest.update(choice.model_dump_json().encode())
+        self._index = _TermIndex(
+            variants=variants,
+            lengths={ch: tuple(sorted(sizes, reverse=True)) for ch, sizes in lengths.items()},
+            candidates=choices,
+            categories=categories,
+            duplicate_count=len(candidates) - len(variants),
+            digest=digest.hexdigest() if choices else None,
         )
+        logger.info(
+            "术语表加载完成: total=%d, repeated_sources=%d, categories=%d",
+            len(variants), self.duplicate_count, len(categories),
+        )
+
+    @property
+    def digest(self) -> str | None:
+        return self._index.digest
 
     @property
     def loaded(self) -> bool:
-        return bool(self.entries)
+        return bool(self._index.variants)
 
     @property
     def duplicate_count(self) -> int:
-        return self._duplicate_count
+        return self._index.duplicate_count
 
-    # ---------- 命中匹配 ----------
+    @property
+    def candidates(self) -> tuple[TermEntry, ...]:
+        return self._index.candidates
+
+    @property
+    def entries(self) -> list[TermEntry]:
+        """Canonical lookup view, one entry per source for legacy consumers."""
+        return [choices[0] for choices in self._index.variants.values()]
+
+    @property
+    def term_dict(self) -> dict[str, str]:
+        return {entry.source: entry.target for entry in self.entries}
+
+    @property
+    def term_categories(self) -> dict[str, list[TermEntry]]:
+        return self._index.categories
 
     def find_matches(self, text: str) -> list[TermEntry]:
-        """扫描原文中命中的术语，按出现顺序去重返回完整条目。
-
-        正则匹配为 Unicode 大小写不敏感，并天然产生不重叠区间。``load``
-        已按长度降序构建正则，因此同一起点优先最长术语；同一术语
-        多次出现只返回一次。
-        命中结果会作为"强烈推荐"参考段注入 Prompt，由 LLM 结合语境决定是否采用。
-        """
-        if not text or self._pattern is None:
+        """Longest non-overlapping matches, in text order, with all variants."""
+        index = self._index
+        if not text or not index.variants:
             return []
+        normalized = unicodedata.normalize("NFC", text)
+        folded = normalized.casefold()
+        # A single character can fold to multiple code points, e.g. ß → ss.
+        # Neither a start nor an end may split one of these expansions.
+        inside: set[int] = set()
+        if len(normalized) != len(folded):
+            start = 0
+            for char in normalized:
+                end = start + len(char.casefold())
+                inside.update(range(start + 1, end))
+                start = end
 
-        seen: set[str] = set()
-        matches: list[TermEntry] = []
-        for m in self._pattern.finditer(text):
-            key = m.group(0).casefold()
-            if key in seen:
+        matches = []
+        seen = set()
+        i = 0
+        while i < len(folded):
+            if i in inside:
+                i += 1
                 continue
-            seen.add(key)
-            # 命中即返回该 source 的**所有**候选，让模型看到全部选择。
-            matches.extend(self._variants_by_fold.get(key, ()))
+            for size in index.lengths.get(folded[i], ()):
+                end = i + size
+                if end > len(folded) or end in inside:
+                    continue
+                key = folded[i:end]
+                if key in index.variants:
+                    if key not in seen:
+                        seen.add(key)
+                        matches.extend(index.variants[key])
+                    i = end
+                    break
+            else:
+                i += 1
         return matches
 
-    # ---------- 查询辅助 ----------
-
     def to_entries(self) -> list[TermEntry]:
-        return list(self.entries)
+        return self.entries
 
     def lookup(self, source: str) -> str | None:
-        entry = self._entries_by_fold.get(source.strip().casefold())
-        return entry.target if entry is not None else None
+        variants = self._index.variants.get(term_key(source))
+        return variants[0].target if variants else None
 
 
 # ---------- 模块级单例 ----------
@@ -177,4 +198,5 @@ __all__ = [
     "TerminologyService",
     "get_terminology_service",
     "reset_terminology_service",
+    "term_key",
 ]

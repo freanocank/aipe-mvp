@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -8,6 +7,7 @@ from app.api.projects import router
 from app.services.project_service import (
     ProjectNameConflict,
     ProjectRegistry,
+    ProjectResourceManager,
     get_project_resource_manager,
 )
 from app.services.rag_service import get_rag_service
@@ -22,9 +22,8 @@ def test_duplicate_projects_return_409_and_keep_the_original(tmp_path):
 
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[get_project_resource_manager] = lambda: SimpleNamespace(
-        registry=registry, terminology=lambda _: SimpleNamespace(entries=[]),
-    )
+    resources = ProjectResourceManager(registry)
+    app.dependency_overrides[get_project_resource_manager] = lambda: resources
     app.dependency_overrides[get_rag_service] = Rag
     with TestClient(app) as client:
         first = client.post("/projects", json={"name": "创神 Alpha", "source_lang": "en", "target_lang": "tr"})

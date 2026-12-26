@@ -203,7 +203,7 @@ def _read_json(path: Path | None, expected_type: type, label: str):
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"{label} 读取失败: {path}: {exc}") from exc
     if not isinstance(value, expected_type):
-        raise ValueError(f"{label} 顶层类型必须是 {expected_type.__name__}: {path}")
+        raise TypeError(f"{label} 顶层类型必须是 {expected_type.__name__}: {path}")
     return value
 
 

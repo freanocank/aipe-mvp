@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 from collections.abc import Iterable, Mapping
@@ -34,9 +35,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from app.config import Settings, get_settings
 from app.dependencies import reset_runtime_caches
+from app.utils.text_utils import read_strict_json
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +124,7 @@ _lock = Lock()
 # 覆盖值写进 os.environ 之前，被它遮住的真实环境变量值（docker env 注入的那些）。
 # 摘除覆盖时必须放回去，否则 DELETE 会把容器传入的 LLM_MODEL 一并删掉，
 # 「回到 .env / 环境变量」会静默退化成「回到代码默认值」。
-_shadowed_env: dict[str, str] = {}
+_shadowed_env: dict[str, str | None] = {}
 
 
 class RuntimeConfigError(Exception):
@@ -173,19 +176,18 @@ def _to_number(raw: Any, spec: _KeySpec) -> int | float | None:
     """按 spec.kind 转换数字。bool 是 int 的子类，必须显式排除。"""
     if isinstance(raw, bool):
         return None
-    if spec.kind == "int":
-        if isinstance(raw, int):
-            return raw
-        if isinstance(raw, str) and raw.strip().lstrip("+-").isdigit():
-            return int(raw.strip())
-        return None
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    if isinstance(raw, str):
-        try:
-            return float(raw.strip())
-        except ValueError:
-            return None
+    try:
+        if spec.kind == "int":
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, str) and raw.strip().lstrip("+-").isdecimal():
+                return int(raw.strip())
+        elif isinstance(raw, (int, float, str)):
+            value = float(raw)
+            if math.isfinite(value):
+                return value
+    except (ValueError, OverflowError):
+        pass
     return None
 
 
@@ -221,10 +223,16 @@ def _coerce(key: str, spec: _KeySpec, raw: Any) -> Any:
     text = raw.strip()
     if not text and not spec.allow_empty:
         _reject()
-    if len(text) > spec.max_length:
+    if len(text) > spec.max_length or not text.isprintable():
         _reject()
-    if spec.kind == "url" and not text.startswith(("http://", "https://")):
-        _reject()
+    if spec.kind == "url":
+        try:
+            parts = urlsplit(text)
+            if (parts.scheme not in {"http", "https"} or not parts.hostname
+                    or any(ch.isspace() for ch in text) or parts.port == 0):
+                _reject()
+        except ValueError:
+            _reject()
     return text
 
 
@@ -290,7 +298,7 @@ def load_overrides() -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = read_strict_json(path.read_bytes())
     except (OSError, ValueError) as exc:
         logger.warning("运行时配置覆盖文件无法解析，已忽略 file=%s error=%s", path, type(exc).__name__)
         return {}
@@ -309,106 +317,52 @@ def load_overrides() -> dict[str, Any]:
         return {}
 
 
-def apply_overrides(values: Mapping[str, Any]) -> None:
-    """把覆盖值写进 ``os.environ``，然后清掉 settings 与服务单例缓存。
-
-    这是覆盖值真正生效的唯一入口。清缓存必须在写入之后：先清再写会按旧值重建一遍。
-    被遮住的真实环境变量记进 ``_shadowed_env``，供摘除时还原；只写不删 —— 摘除多余键
-    由 ``_activate`` 负责。
-    """
-    with _lock:
-        for key, value in values.items():
-            if key not in _shadowed_env and key in os.environ:
-                _shadowed_env[key] = os.environ[key]
-            os.environ[key] = _to_env_string(value)
+def _activate(values: Mapping[str, Any]) -> None:
+    """Publish all values while holding _lock. Absence is an original value too."""
+    for key in _overrides.keys() - values.keys():
+        original = _shadowed_env.pop(key)
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+    for key, value in values.items():
+        _shadowed_env.setdefault(key, os.environ.get(key))
+        os.environ[key] = _to_env_string(value)
+    _overrides.clear()
+    _overrides.update(values)
     reset_runtime_caches()
 
 
-def _restore_environ(key: str) -> None:
-    """摘掉某个覆盖键：有被遮住的真实环境变量就还原，否则直接删除。"""
-    original = _shadowed_env.pop(key, None)
-    if original is None:
-        os.environ.pop(key, None)
-    else:
-        os.environ[key] = original
-
-
-def _activate(previous: Mapping[str, Any], values: Mapping[str, Any]) -> None:
-    """把内存覆盖集合同步到 ``os.environ``：先摘掉不再覆盖的键，再应用新值。"""
+def apply_overrides(values: Mapping[str, Any]) -> None:
+    """Apply validated updates in memory without rewriting the saved file."""
+    validated = validate_values(values)
     with _lock:
-        for key in set(previous) - set(values):
-            _restore_environ(key)
-    apply_overrides(values)
+        _activate({**_overrides, **validated})
 
 
 def set_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
-    """校验 → 与现有覆盖合并 → 原子落盘 → 热更新；返回合并后的覆盖集合。
-
-    合并（而不是整体替换）是有意为之：运维只想调 ``LLM_TEMPERATURE`` 时，不该因为
-    一次 PUT 就把之前的 ``LLM_MODEL`` 覆盖悄悄抹掉、回落到 ``.env`` 里的旧值。
-    要整体清空用 ``clear_overrides()``（DELETE /config）。
-
-    校验失败时异常直接抛出：不写盘、不改 ``os.environ``，旧配置继续生效。
-    """
+    """Validate and persist the merged configuration before changing live services."""
     validated = validate_values(values)
     with _lock:
-        previous = dict(_overrides)
-        merged = {**previous, **validated}
-        # 先落盘再改内存：落盘失败时内存与 environ 保持原样，不会出现「重启就变回去」的假成功。
+        merged = {**_overrides, **validated}
         _write_file(overrides_path(), merged)
-        _overrides.clear()
-        _overrides.update(merged)
-    _activate(previous, merged)
-    return merged
+        _activate(merged)
+        return merged
 
 
 def clear_overrides() -> None:
-    """删除覆盖文件并回到 ``.env`` / 代码默认值（DELETE /config 与测试用）。"""
+    """Remove persisted overrides and restore the original environment."""
     with _lock:
-        previous = dict(_overrides)
         overrides_path().unlink(missing_ok=True)
-        _overrides.clear()
-    _activate(previous, {})
+        _activate({})
 
 
 def load_and_apply_on_startup() -> dict[str, Any]:
-    """lifespan 启动钩子：读盘 → 校验 → 应用，返回实际生效的覆盖集合。
-
-    容器 ``restart`` 不会重读 ``env_file``，也没有别的地方会恢复覆盖值，所以这里是
-    「重启后覆盖仍然生效」的唯一保障。
-    """
-    values = load_overrides()
+    """Reconcile disk and process state, including a repeated lifespan start."""
     with _lock:
-        _overrides.clear()
-        _overrides.update(values)
-    # 进程刚起，environ 里不会有上次运行留下的覆盖键，previous 传空集即可。
-    _activate({}, values)
-    return dict(values)
-
-
-def _env_provided_fields() -> frozenset[str]:
-    """哪些 Settings 字段来自环境变量 / ``.env``，而不是代码默认值。
-
-    探测前把覆盖值从 ``os.environ`` 里临时摘掉：被覆盖遮住的真实环境变量（记录在
-    ``_shadowed_env``）要放回真身，覆盖新增的键直接删除；**没有被覆盖的键一律不碰**，
-    否则容器 env_file 注入的值会被误判成「代码默认值」。
-    用 ``model_fields_set`` 判断：pydantic-settings 会把 env / dotenv 提供的字段记进去。
-    调用方是 async 路由且本函数里没有 await 点，摘除与还原之间不会有别的请求插进来。
-    """
-    restored = {key: os.environ.get(key) for key in _overrides}
-    for key, original in _shadowed_env.items():
-        os.environ[key] = original
-    for key in _overrides:
-        if key not in _shadowed_env:
-            os.environ.pop(key, None)
-    try:
-        return frozenset(Settings().model_fields_set)
-    finally:
-        for key, value in restored.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        values = load_overrides()
+        _activate(values)
+        return values
 
 
 def _mask(key: str, value: Any) -> Any:
@@ -422,13 +376,17 @@ def _mask(key: str, value: Any) -> Any:
 
 def config_snapshot() -> dict[str, Any]:
     """当前有效配置 + 每项来源（GET /config 用），密钥已脱敏。"""
-    settings = get_settings()
-    env_fields = _env_provided_fields()
+    # Overridden fields have explicit provenance. For all other fields the
+    # settings instance already knows which values came from env or dotenv.
+    with _lock:
+        settings = get_settings()
+        overridden = frozenset(_overrides)
+    env_fields = settings.model_fields_set
     values: dict[str, Any] = {}
     provenance: dict[str, Provenance] = {}
     for key in ALLOWED_KEYS:
         field = _field_name(key)
-        if key in _overrides:
+        if key in overridden:
             provenance[key] = "override"
         elif field in env_fields:
             provenance[key] = "env"
@@ -438,7 +396,7 @@ def config_snapshot() -> dict[str, Any]:
     return {
         "values": values,
         "provenance": provenance,
-        "overridden_keys": sorted(_overrides),
+        "overridden_keys": sorted(overridden),
         "overrides_file": str(overrides_path(settings)),
         # 只回报「写接口是否可用」，不回显 token 本身；GET 无需鉴权，这个信息不敏感。
         "write_enabled": bool(settings.config_admin_token),
@@ -447,11 +405,11 @@ def config_snapshot() -> dict[str, Any]:
 
 __all__ = [
     "ALLOWED_KEYS",
-    "SECRET_KEYS",
     "OVERRIDE_FILENAME",
-    "RuntimeConfigError",
+    "SECRET_KEYS",
     "ConfigKeyNotAllowed",
     "ConfigValueInvalid",
+    "RuntimeConfigError",
     "apply_overrides",
     "clear_overrides",
     "config_snapshot",

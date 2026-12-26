@@ -5,7 +5,7 @@
   强制使用同一目标语句式（一致性优于逐句翻译）。
 - **工作单元**：每个模板组 = 一个 unit（一次 LLM 调用）；其余单句按 ``batch_size`` 切片，
   每片 = 一个 unit（串行调用 ``translate_single``）。
-- **并发**：不同 unit 通过 ``asyncio.Semaphore(max_concurrent)`` 并发，每完成一个 unit 落盘。
+- **并发**：不同 unit 由固定数量的 worker 并发执行，每完成一个 unit 落盘。
 - **断点续传**：启动时读 ``.progress.json``，跳过已完成 unit。聚类对相同输入是确定性的，
   因此 unit 索引在 resume 间稳定。
 - **单句容错**：``translate_single`` / ``translate_group`` 内部已捕获异常，整组解析失败会
@@ -23,13 +23,14 @@ import time
 from dataclasses import dataclass
 from typing import Literal, Unpack
 
-from app.config import Settings
+from app.config import MAX_BATCH_SIZE, Settings
+from app.observability import safe_exception_stack
 from app.schemas.translate import BatchTranslateResponse, TranslationResult
 from app.services.style_guide_service import ContentType, resolve_content_type
 from app.services.translation_output import valid_translation
 from app.services.translation_pipeline import TranslationOptions, TranslationPipeline
 from app.utils.cluster import cluster_by_structure
-from app.utils.progress_tracker import ProgressTracker
+from app.utils.progress_tracker import ProgressConflictError, ProgressTracker
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,9 @@ class BatchProcessor:
         ``content_types`` 及全部对话上下文字段均与 ``texts`` 一一对应，传入非空值时
         直接复用。单行对话仍经 ``translate_dialog`` 进入单句路径，以保留人物与场景元数据。
         """
-        bs = batch_size or self.batch_size
+        bs = self.batch_size if batch_size is None else batch_size
+        if type(bs) is not int or not 1 <= bs <= MAX_BATCH_SIZE:
+            raise ValueError(f"batch_size 必须为 1 至 {MAX_BATCH_SIZE} 的整数")
         effective_project_id = project_id or self.settings.default_project
         effective_cluster: bool | None = None
         total_orig = len(texts)
@@ -254,30 +257,55 @@ class BatchProcessor:
 
         # Validate the same snapshot that will be used by the workers.
         worker = self
-        glossary_digest = None
+        glossary_digest = resource_digest = None
+        tag_rules = None
         if isinstance(self.pipeline, TranslationPipeline):
             worker = BatchProcessor(self.pipeline.for_batch(options), self.settings)
+            tag_rules = list(worker.pipeline.tag_rules) or None
             glossary_digest = worker.pipeline.glossary_digest
+            resource_digest = worker.pipeline.resource_digest(options)
         tracker = ProgressTracker(task_id, self.progress_dir)
-        state = await tracker.init(
-            total=total_orig,
-            batch_size=bs,
-            total_batches=total_units,
-            sources=unique_texts,
-            content_types=unique_types,
-            units=[list(u.indices) for u in units],
-            orig_to_unique=orig_to_unique,
-            context={
-                **options,
-                **dialog_context,
-                "glossary_digest": glossary_digest,
-                "protected_tokens": unique_protected,
-                "dialog_mode": bool(dialog_mode),
-                "enable_cluster": effective_cluster,
-            },
-        )
+        with tracker.claim():
+            state = await tracker.init(
+                total=total_orig,
+                batch_size=bs,
+                total_batches=total_units,
+                sources=unique_texts,
+                content_types=unique_types,
+                units=[list(u.indices) for u in units],
+                orig_to_unique=orig_to_unique,
+                context={
+                    **options,
+                    **dialog_context,
+                    "glossary_digest": glossary_digest,
+                    "resource_digest": resource_digest,
+                    "tag_rules": tag_rules,
+                    "protected_tokens": unique_protected,
+                    "dialog_mode": bool(dialog_mode),
+                    "enable_cluster": effective_cluster,
+                },
+            )
+            return await worker._execute_units(
+                tracker, state, units, resolved_types, unique_protected, options
+            )
+
+    async def _execute_units(
+        self,
+        tracker: ProgressTracker,
+        state: dict,
+        units: list[WorkUnit],
+        resolved_types: list[ContentType | None],
+        unique_protected: list[list[str]],
+        options: TranslationOptions,
+    ) -> BatchTranslateResponse:
+        task_id = tracker.task_id
+        total_orig = state["total"]
+        unique_texts = state["sources"]
+        orig_to_unique = state["orig_to_unique"]
+        total_units = len(units)
         # 缺行的批次重跑，失败的批次只替换失败行。
         saved = state["results_by_batch"]
+        tag_rules = self.pipeline.tag_rules if isinstance(self.pipeline, TranslationPipeline) else ()
         # 旧版本有些空译文和丢标签的结果也标为成功。复用前按当前规则复核。
         for idx, unit in enumerate(units):
             previous = saved.get(str(idx)) or []
@@ -286,7 +314,9 @@ class BatchProcessor:
             for row, index in zip(previous, unit.indices, strict=True):
                 if row.get("status") == "success" and (
                     (row.get("source") or "").strip() != unique_texts[index].strip()
-                    or not valid_translation(row.get("translation"), unique_protected[index])
+                    or not valid_translation(
+                        row.get("translation"), unique_protected[index], source=unique_texts[index], tag_rules=tag_rules
+                    )
                 ):
                     row["status"] = "error"
         completed = {
@@ -301,10 +331,15 @@ class BatchProcessor:
                 "task=%s 断点续传：已完成 %d / %d units", task_id, len(completed), total_units
             )
 
-        sem = asyncio.Semaphore(self.max_concurrent)
+        pending = ((i, unit) for i, unit in enumerate(units) if i not in completed)
 
-        async def _run_one_unit(idx: int, unit: WorkUnit) -> None:
-            async with sem:
+        async def _run_worker() -> None:
+            first = True
+            for idx, unit in pending:
+                if not first:
+                    # 仅在两次工作之间节流。最后一批无需再等待。
+                    await asyncio.sleep(self.batch_sleep)
+                first = False
                 t0 = time.monotonic()
                 sources = [unique_texts[i] for i in unit.indices]
                 unit_tokens = [unique_protected[i] for i in unit.indices]
@@ -313,23 +348,30 @@ class BatchProcessor:
                 previous = saved.get(str(idx)) or []
                 if len(previous) != len(sources):
                     previous = []
+                locked = {}
+                if previous and unit.kind != "single" and isinstance(self.pipeline, TranslationPipeline):
+                    locked["saved_results"] = [
+                        TranslationResult.model_validate(row) if row["status"] == "success" else None
+                        for row in previous
+                    ]
                 if unit.kind == "group":
-                    results = await worker._run_group(
-                        sources, protected_tokens=unit_tokens, content_type=hint, **options
+                    results = await self._run_group(
+                        sources, protected_tokens=unit_tokens, content_type=hint, **locked, **options
                     )
                 elif unit.kind == "dialog":
-                    results = await worker._run_dialog(
+                    results = await self._run_dialog(
                         sources,
                         protected_tokens=unit_tokens,
                         speakers=unit.speakers or [None] * len(sources),
                         times=unit.times,
                         dialog_id=unit.dialog_id,
                         content_type=hint,
+                        **locked,
                         **unit.context_fields(),
                         **options,
                     )
                 else:
-                    results = await worker._run_singles(
+                    results = await self._run_singles(
                         sources,
                         protected_tokens=unit_tokens,
                         content_types=unit_cts,
@@ -338,12 +380,25 @@ class BatchProcessor:
                         **unit.context_fields(),
                         **options,
                     )
-                # Group/dialog prompts need all rows for context. Preserve earlier successes.
-                rows = [r.model_dump(mode="json") for r in results]
-                for pos, old in enumerate(previous):
-                    if old.get("status") == "success":
-                        rows[pos] = old
-                await tracker.save_batch(idx, rows)
+                # 已有成功行保持锁定。任何错行都不能以另一条原文的名义持久化。
+                rows = []
+                for pos, (source, candidate) in enumerate(zip(sources, results, strict=True)):
+                    if previous and previous[pos].get("status") == "success":
+                        rows.append(previous[pos])
+                        continue
+                    result = candidate
+                    if not isinstance(result, TranslationResult) or result.source.strip() != source.strip():
+                        result = self._failure(source, "ROW_MISMATCH")
+                    elif result.status not in ("success", "error"):
+                        result = self._failure(source)
+                    elif result.status == "success" and not valid_translation(
+                        result.translation, unit_tokens[pos], source=source, tag_rules=tag_rules,
+                    ):
+                        result = self._failure(source, "TAG_MISMATCH")
+                    rows.append(result.model_dump(mode="json"))
+                if isinstance(self.pipeline, TranslationPipeline):
+                    self.pipeline.verify_revisions()
+                record(idx, rows)
                 logger.info(
                     "task=%s unit %d/%d (%s, n=%d) 完成 %.2fs",
                     task_id,
@@ -353,16 +408,20 @@ class BatchProcessor:
                     len(sources),
                     time.monotonic() - t0,
                 )
-                if self.batch_sleep > 0:
-                    await asyncio.sleep(self.batch_sleep)
 
-        coros = [_run_one_unit(i, u) for i, u in enumerate(units) if i not in completed]
-        if coros:
-            await asyncio.gather(*coros)
+        worker_count = min(self.max_concurrent, total_units - len(completed))
+        if worker_count:
+            with tracker.record_batches(state) as record:
+                tasks = [asyncio.create_task(_run_worker()) for _ in range(worker_count)]
+                try:
+                    await asyncio.gather(*tasks)
+                finally:
+                    # 释放文件锁和合并进度前先等待所有写入者退出。
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
-        ordered_dicts = self._restore_order(
-            [u.indices for u in units], tracker.load()["results_by_batch"], orig_to_unique
-        )
+        ordered_dicts = self._restore_order(state["units"], saved, orig_to_unique)
         results = [TranslationResult(**d) for d in ordered_dicts]
         completed_count = len(results)
         progress_pct = (completed_count / total_orig * 100.0) if total_orig else 100.0
@@ -433,8 +492,10 @@ class BatchProcessor:
                     units.append(WorkUnit(kind="group", indices=indices))
 
         singles.sort()
-        for start in range(0, len(singles), batch_size):
-            units.append(WorkUnit(kind="single", indices=singles[start : start + batch_size]))
+        units.extend(
+            WorkUnit(kind="single", indices=singles[start : start + batch_size])
+            for start in range(0, len(singles), batch_size)
+        )
         return units
 
     def _build_dialog_units(
@@ -497,21 +558,21 @@ class BatchProcessor:
                     segments.append([])
                 segments[-1].append(index)
                 current_type = hint or current_type
-            for segment in segments:
-                units.append(
-                    WorkUnit(
-                        kind="dialog",
-                        indices=segment,
-                        speakers=[speakers[i] for i in segment],
-                        times=[times[i] for i in segment],
-                        dialog_id=did,
-                        addressees=[addressees[i] for i in segment],
-                        scene_ids=[scene_ids[i] for i in segment],
-                        relationship_stages=[relationship_stages[i] for i in segment],
-                        scene_tones=[scene_tones[i] for i in segment],
-                        context_notes=[context_notes[i] for i in segment],
-                    )
+            units.extend(
+                WorkUnit(
+                    kind="dialog",
+                    indices=segment,
+                    speakers=[speakers[i] for i in segment],
+                    times=[times[i] for i in segment],
+                    dialog_id=did,
+                    addressees=[addressees[i] for i in segment],
+                    scene_ids=[scene_ids[i] for i in segment],
+                    relationship_stages=[relationship_stages[i] for i in segment],
+                    scene_tones=[scene_tones[i] for i in segment],
+                    context_notes=[context_notes[i] for i in segment],
                 )
+                for segment in segments
+            )
 
         # 散句按原始顺序切片成 single units
         orphans.sort()
@@ -534,12 +595,15 @@ class BatchProcessor:
     # ---------- 单元执行 ----------
 
     @staticmethod
-    def _failure(source: str, exc: Exception, code: str = "AI_FAIL") -> TranslationResult:
+    def _failure(source: str, code: str = "AI_FAIL") -> TranslationResult:
         return TranslationResult(
             source=source,
             translation=f"[ERROR: {code}] {source}",
             status="error",
-            error_msg=str(exc),
+            error_msg={
+                "TAG_MISMATCH": "译文为空或未保留原文标记",
+                "ROW_MISMATCH": "译文与原文行不匹配",
+            }.get(code, "翻译失败，请重试"),
         )
 
     async def _run_group(
@@ -561,8 +625,9 @@ class BatchProcessor:
                 raise ValueError("整组译文数量与原文不一致")
             return results
         except Exception as exc:
-            logger.exception("整组翻译失败")
-            return [self._failure(s, exc) for s in sources]
+            logger.exception("整组翻译失败 type=%s", type(exc).__name__, exc_info=False,
+                             extra={"exception_stack": safe_exception_stack(exc)})
+            return [self._failure(s) for s in sources]
 
     async def _run_dialog(
         self,
@@ -589,8 +654,9 @@ class BatchProcessor:
                 raise ValueError("对话译文数量与原文不一致")
             return results
         except Exception as exc:
-            logger.exception("对话翻译失败 dialog_id=%s", dialog_id)
-            return [self._failure(s, exc, "DIALOG_FAIL") for s in sources]
+            logger.exception("对话翻译失败 type=%s", type(exc).__name__, exc_info=False,
+                             extra={"exception_stack": safe_exception_stack(exc)})
+            return [self._failure(s, "DIALOG_FAIL") for s in sources]
 
     async def _run_singles(
         self,
@@ -634,8 +700,9 @@ class BatchProcessor:
                     **options,
                 )
             except Exception as exc:
-                logger.exception("单句翻译失败")
-                result = self._failure(source, exc)
+                logger.exception("单句翻译失败 type=%s", type(exc).__name__, exc_info=False,
+                                 extra={"exception_stack": safe_exception_stack(exc)})
+                result = self._failure(source)
             results.append(result)
         return results
 
@@ -669,14 +736,34 @@ class BatchProcessor:
         state = tracker.load()
         total = int(state.get("total") or 0)
 
-        units_meta: list[list[int]] = state.get("units") or []
-        results_by_batch = state.get("results_by_batch") or {}
-
-        if units_meta:
-            mapping = state.get("orig_to_unique") or list(range(total))
-            ordered_dicts = self._restore_order(units_meta, results_by_batch, mapping)
-        else:
-            ordered_dicts = tracker.collect_results(state)
+        units = state["units"]
+        sources = state["sources"]
+        mapping = state["orig_to_unique"]
+        protected = state["context"].get("protected_tokens")
+        tag_rules = tuple(state["context"].get("tag_rules", ()))
+        unique = len(set(mapping)) if mapping else total
+        by_index: dict[int, dict] = {}
+        for key, rows in state["results_by_batch"].items():
+            batch_index = int(key)
+            if units:
+                indices = units[batch_index]
+            else:
+                # Old checkpoints used consecutive slices. Keep the actual batch
+                # index when a later slice finishes before the preceding one.
+                start = batch_index * state["batch_size"]
+                indices = range(start, min(start + state["batch_size"], unique))
+            if not rows or len(rows) != len(indices):
+                raise ProgressConflictError("任务进度中的译文行数不完整，请重新续传")
+            for row, index in zip(rows, indices, strict=True):
+                source = sources[index] if sources else row["source"]
+                if row["source"].strip() != source.strip():
+                    raise ProgressConflictError("任务进度中的译文与原文行不匹配，请重新续传")
+                if row["status"] == "success" and not valid_translation(
+                    row["translation"], protected[index] if protected else None, source=source, tag_rules=tag_rules,
+                ):
+                    raise ProgressConflictError("任务进度中的译文为空或缺失标记，请重新续传")
+                by_index[index] = row
+        ordered_dicts = [by_index[i] for i in (mapping or sorted(by_index)) if i in by_index]
 
         results = [TranslationResult(**d) for d in ordered_dicts]
         completed_count = len(results)

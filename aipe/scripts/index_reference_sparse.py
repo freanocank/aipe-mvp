@@ -9,30 +9,59 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client import AsyncQdrantClient, models
 
 from app.config import get_settings
-from app.services.rag_service import _to_sparse
-
+from app.errors import TranslationError
+from app.services.rag_service import _to_sparse, require_completed
+from app.utils.progress_tracker import CorpusRevisions
+from app.utils.text_utils import read_strict_json
 
 ID_NAMESPACE = uuid.UUID("9ca7a9a3-6650-41b6-b99c-7cbe8de22ad8")
 VECTOR_NAME = "sparse"
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+class _ReferenceRow(BaseModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+    chunk_id: str = Field(pattern=r"\S")
 
 
-async def _collection_exists(client: AsyncQdrantClient, collection: str) -> bool:
-    try:
-        await client.get_collection(collection)
-        return True
-    except Exception:
-        return False
+class _Chunk(_ReferenceRow):
+    chapter_title: str
+    text: str = Field(pattern=r"\S")
+    sha256: str
+
+
+class _Aliases(_ReferenceRow):
+    sparse_search_text: str = Field(pattern=r"\S")
+    chapter_number: int | None
+    line_start: int
+    line_end: int
+    source_aliases: list[str]
+    client_terms: list[dict[str, Any]]
+
+
+def _read_jsonl[T: _ReferenceRow](path: Path, model: type[T]) -> dict[str, T]:
+    records = {}
+    with path.open(encoding="utf-8-sig") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                record = model.model_validate(read_strict_json(line))
+            except ValueError as exc:
+                raise ValueError(f"{path.name} line {number} is invalid") from exc
+            if record.chunk_id in records:
+                raise ValueError(f"{path.name} line {number} contains a repeated chunk ID")
+            records[record.chunk_id] = record
+    if not records:
+        raise ValueError(f"{path.name} contains no records")
+    return records
 
 
 async def _create(client: AsyncQdrantClient, collection: str) -> None:
-    await client.create_collection(
+    created = await client.create_collection(
         collection_name=collection,
         vectors_config={},
         sparse_vectors_config={
@@ -43,62 +72,56 @@ async def _create(client: AsyncQdrantClient, collection: str) -> None:
         },
         on_disk_payload=True,
     )
+    if not created:
+        raise TranslationError("Qdrant 未确认参考库已创建")
 
 
 async def command_index(args: argparse.Namespace) -> None:
+    if args.batch_size <= 0:
+        raise ValueError("batch size must be positive")
+    if args.reset and not args.collection.startswith("lom_reference_"):
+        raise SystemExit("refusing to reset a collection outside the lom_reference_ namespace")
+    # Validate both complete files before any destructive operation, including later batches.
+    chunks = _read_jsonl(args.chunks, _Chunk)
+    aliases = _read_jsonl(args.alias_map, _Aliases)
+    if chunks.keys() != aliases.keys():
+        raise ValueError("chunk and alias-map IDs differ")
     settings = get_settings()
-    client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port, timeout=60.0)
-    try:
-        exists = await _collection_exists(client, args.collection)
-        if args.reset and exists:
-            if not args.collection.startswith("lom_reference_"):
-                raise SystemExit("refusing to reset a collection outside the lom_reference_ namespace")
-            await client.delete_collection(args.collection)
-            exists = False
-        if not exists:
-            await _create(client, args.collection)
-
-        chunks = {item["chunk_id"]: item for item in _read_jsonl(args.chunks)}
-        aliases = _read_jsonl(args.alias_map)
-        if set(chunks) != {item["chunk_id"] for item in aliases}:
-            raise SystemExit("chunk and alias-map IDs differ")
-
-        total = len(aliases)
-        indexed = 0
-        for start in range(0, total, args.batch_size):
-            batch = aliases[start:start + args.batch_size]
-            points: list[models.PointStruct] = []
-            for item in batch:
-                chunk = chunks[item["chunk_id"]]
-                search_text = str(item["sparse_search_text"])
-                points.append(
-                    models.PointStruct(
-                        id=str(uuid.uuid5(ID_NAMESPACE, item["chunk_id"])),
-                        vector={VECTOR_NAME: _to_sparse(search_text)},
+    with CorpusRevisions(settings.progress_dir).writing(args.collection):
+        client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port, timeout=60.0)
+        try:
+            exists = await client.collection_exists(args.collection)
+            if args.reset and exists:
+                if not await client.delete_collection(args.collection):
+                    raise TranslationError("Qdrant 未确认参考库已删除")
+                exists = False
+            if not exists:
+                await _create(client, args.collection)
+            ids = list(aliases)
+            total = len(ids)
+            for start in range(0, total, args.batch_size):
+                points = []
+                for key in ids[start:start + args.batch_size]:
+                    item = aliases[key]
+                    points.append(models.PointStruct(
+                        id=str(uuid.uuid5(ID_NAMESPACE, key)),
+                        vector={VECTOR_NAME: _to_sparse(item.sparse_search_text)},
                         payload={
                             "entry_kind": "client_reference_corpus",
                             "source_id": "source.lom.lord_txt.v1",
-                            "chunk_id": item["chunk_id"],
-                            "chapter_number": item["chapter_number"],
-                            "chapter_title": chunk["chapter_title"],
-                            "line_start": item["line_start"],
-                            "line_end": item["line_end"],
-                            "text": chunk["text"],
-                            "source_aliases": item["source_aliases"],
-                            "client_terms": item["client_terms"],
-                            "sha256": chunk["sha256"],
+                            **chunks[key].model_dump(),
+                            **item.model_dump(exclude={"sparse_search_text"}),
                         },
-                    )
-                )
-            await client.upsert(collection_name=args.collection, points=points, wait=True)
-            indexed += len(points)
-            print(f"indexed={indexed}/{total}", flush=True)
-        count = await client.count(collection_name=args.collection, exact=True)
-        print(json.dumps({"collection": args.collection, "expected": total, "points": count.count}, ensure_ascii=False))
-        if count.count != total:
-            raise SystemExit("Qdrant point count mismatch")
-    finally:
-        await client.close()
+                    ))
+                result = await client.upsert(collection_name=args.collection, points=points, wait=True)
+                require_completed(result)
+                print(f"indexed={start + len(points)}/{total}", flush=True)
+            count = await client.count(collection_name=args.collection, exact=True)
+            print(json.dumps({"collection": args.collection, "expected": total, "points": count.count}, ensure_ascii=False))
+            if count.count != total:
+                raise SystemExit("Qdrant point count mismatch")
+        finally:
+            await client.close()
 
 
 async def command_search(args: argparse.Namespace) -> None:

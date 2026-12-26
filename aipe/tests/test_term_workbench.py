@@ -305,6 +305,7 @@ async def test_chat_first_output_and_idle_deadlines_close_provider_stream(partia
     chunks = []
     with pytest.raises(TranslationError, match="中断" if partial else "超时"):
         async for chunk in service.stream_chat([{"role": "user", "content": "你好"}]):
+            assert isinstance(chunk, str)
             chunks.append(chunk)
     assert chunks == (["开始"] if partial else [])
     assert stream.closed

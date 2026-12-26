@@ -8,7 +8,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-
 PROJECT_ID = "lom/zh-en"
 REFERENCE_ASSETS = {
     "full_reference_manifest": (
@@ -109,7 +108,7 @@ def sha256(path: Path) -> str:
 def load_object(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
-        raise ValueError(f"JSON top level is not an object: {path}")
+        raise TypeError(f"JSON top level is not an object: {path}")
     return value
 
 

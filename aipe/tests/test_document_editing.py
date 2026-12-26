@@ -118,7 +118,7 @@ async def test_kb_failure_restores_points_and_metadata(kb):
 
 @pytest.mark.asyncio
 async def test_kb_serializes_edits_and_recovers_legacy_markdown(kb):
-    registry, item, raw, chunks = kb
+    registry, item, _, chunks = kb
     rag = RAG()
     await rag.index(chunks_to_corpus_entries(chunks, file=item))
     registry.source_path(item).unlink()
@@ -132,7 +132,7 @@ async def test_kb_serializes_edits_and_recovers_legacy_markdown(kb):
 
 @pytest.mark.asyncio
 async def test_kb_rejects_empty_non_markdown_and_incomplete_legacy(kb):
-    registry, item, raw, chunks = kb
+    registry, item, _, _ = kb
     rag = RAG()
     with pytest.raises(HTTPException) as empty:
         await save_knowledge_document(item.id, DocumentContentUpdate(content="  ", version=item.sha256), rag, SETTINGS)
@@ -172,3 +172,212 @@ async def test_real_qdrant_client_disable_shrink_and_restore_preserves_other_fil
         assert len(other) == 1 and "disabled" not in other[0].payload
     finally:
         await client.close()
+
+
+def test_concurrent_style_saves_only_accept_one_version(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.api import style_guide
+
+    registry = ProjectRegistry(tmp_path)
+    pid, _ = registry.create(name="Version", source_lang="zh", target_lang="en", qdrant_collection="test")
+    initial = asyncio.run(get_style_guide_content(pid, ProjectResourceManager(registry)))
+    rendezvous = Barrier(2)
+    parse = style_guide.parse_style_guide_bytes
+
+    def parse_at_same_time(*args, **kwargs):
+        content = parse(*args, **kwargs)
+        rendezvous.wait(timeout=4)
+        return content
+
+    monkeypatch.setattr(style_guide, "parse_style_guide_bytes", parse_at_same_time)
+
+    def write(text):
+        manager = ProjectResourceManager(ProjectRegistry(tmp_path))
+        try:
+            saved = asyncio.run(save_style_guide_content(
+                DocumentContentUpdate(content=text, version=initial.version), pid, manager
+            ))
+            assert saved.content == text
+            return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(write, ["# Rules A", "# Rules B"])) == [200, 409]
+
+
+def test_editing_a_shared_guide_creates_only_a_project_override(tmp_path):
+    import json
+
+    registry = ProjectRegistry(tmp_path / "projects")
+    pid, profile = registry.create(name="Guide", source_lang="en", target_lang="de", qdrant_collection="app")
+    shared = tmp_path / "shared.md"
+    shared.write_text("# Shared")
+    path = profile.profile_dir / "profile.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "style_guide": str(shared)}))
+    manager = ProjectResourceManager(registry)
+    assert manager.style_guide(pid).get_rules() == "# Shared"
+    manager.replace_style_guide(pid, "# Local only")
+    assert shared.read_text() == "# Shared"
+    assert ProjectResourceManager(ProjectRegistry(tmp_path / "projects")).style_guide(pid).get_rules() == "# Local only"
+
+
+async def _upload_kb(rag, data, name="items.md"):
+    from io import BytesIO
+
+    from fastapi import UploadFile
+
+    from app.api.knowledge_base import upload_knowledge_base
+    return await upload_knowledge_base(
+        UploadFile(BytesIO(data), filename=name), rag, SETTINGS,
+        kb_type="game", type_=None, source_lang="zh", target_lang="en",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["partial", "short", "save", "cancel"])
+async def test_unsuccessful_kb_upload_never_leaves_unpublished_matching_chunks(tmp_path, monkeypatch, failure):
+    from app.services.knowledge_base_service import KnowledgeBaseError
+    registry = KnowledgeBaseRegistry(tmp_path / "kb.json", game_collection="game", l10n_collection="l10n")
+    monkeypatch.setattr("app.api.knowledge_base.get_knowledge_base_registry", lambda: registry)
+    data = ("# Items\n\n" + "Unpublished. " * 50).encode()
+
+    class Partial(RAG):
+        async def index(self, entries, **kwargs):
+            n = await super().index(entries[:1] if failure != "save" else entries)
+            if failure == "partial":
+                raise RuntimeError("PRIVATE_GATEWAY_MESSAGE")
+            if failure == "cancel":
+                raise asyncio.CancelledError()
+            return n
+
+    if failure == "save":
+        def fail(_items):
+            raise KnowledgeBaseError("PRIVATE_REGISTRY_DETAIL")
+        monkeypatch.setattr(registry, "_write_unlocked", fail)
+    rag = Partial()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else HTTPException) as raised:
+        await _upload_kb(rag, data)
+    assert "PRIVATE_" not in str(raised.value)
+    assert not registry.get("game").files
+    assert not rag.points
+    assert not list(tmp_path.rglob("*.md"))
+
+
+@pytest.mark.asyncio
+async def test_duplicate_kb_upload_does_not_reindex_or_change_chunking(kb, monkeypatch):
+    registry, item, raw, _ = kb
+    monkeypatch.setattr("app.api.knowledge_base.get_knowledge_base_registry", lambda: registry)
+    rag = RAG()
+    response = await _upload_kb(rag, raw, "renamed.md")
+    assert response.deduplicated and response.indexed == 0
+    assert not rag.points
+    assert response.file.disabled and response.file.filename == item.filename
+    assert response.total_chunks == item.chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["enable", "delete", "edit"])
+async def test_kb_metadata_failure_restores_prior_visible_state(kb, monkeypatch, operation):
+    from app.api.knowledge_base import delete_knowledge_file, update_knowledge_file
+    from app.schemas.knowledge_base import KnowledgeFileUpdateRequest
+    registry, item, raw, chunks = kb
+    monkeypatch.setattr("app.api.knowledge_base.get_knowledge_base_registry", lambda: registry)
+
+    class Toggle(RAG):
+        async def set_knowledge_file_disabled(self, collection, *, file_id, disabled):
+            for point in self.points:
+                point.payload["disabled"] = disabled
+            return True
+
+    rag = Toggle()
+    await rag.index(chunks_to_corpus_entries(chunks, file=item))
+    contents = [p.payload["content"] for p in rag.points]
+
+    def fail(_items):
+        raise OSError("PRIVATE_STORAGE_DETAIL")
+
+    monkeypatch.setattr(registry, "_write_unlocked", fail)
+    with pytest.raises(HTTPException) as raised:
+        if operation == "enable":
+            await update_knowledge_file(item.id, KnowledgeFileUpdateRequest(disabled=False), rag)
+        elif operation == "delete":
+            await delete_knowledge_file(item.id, rag)
+        else:
+            request = DocumentContentUpdate(content="# New\n\nUpdated draft", version=item.sha256)
+            await save_knowledge_document(item.id, request, rag, SETTINGS)
+    assert raised.value.status_code in {500, 502}
+    assert "PRIVATE_" not in str(raised.value)
+    assert [p.payload["content"] for p in rag.points] == contents
+    assert all(p.payload["disabled"] for p in rag.points)
+    assert registry.get("game").files == (item,)
+    assert registry.source_path(item).read_bytes() == raw
+    assert list(registry.source_path(item).parent.glob("*.md")) == [registry.source_path(item)]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_knowledge_edit_restores_previous_points(kb):
+    registry, item, raw, chunks = kb
+    class Cancel(RAG):
+        stop = False
+
+        async def index(self, entries, **kwargs):
+            n = await super().index(entries, **kwargs)
+            if self.stop:
+                raise asyncio.CancelledError()
+            return n
+
+    rag = Cancel()
+    await rag.index(chunks_to_corpus_entries(chunks, file=item))
+    rag.stop = True
+    before = list(rag.points)
+    with pytest.raises(asyncio.CancelledError):
+        await save_knowledge_document(
+            item.id, DocumentContentUpdate(content="# Cancel\n\nnew content", version=item.sha256), rag, SETTINGS
+        )
+    assert rag.points == before and registry.source_path(item).read_bytes() == raw
+    assert registry.get("game").files == (item,)
+
+
+@pytest.mark.asyncio
+async def test_knowledge_source_is_verified_before_edit(kb):
+    registry, item, _, _ = kb
+    registry.source_path(item).write_bytes(b"# unrelated source")
+    with pytest.raises(HTTPException) as changed:
+        await get_knowledge_document(item.id, RAG())
+    assert changed.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_two_registry_instances_cannot_commit_overlapping_updates(kb, monkeypatch):
+    registry, item, _, chunks = kb
+    other = KnowledgeBaseRegistry(registry.path, game_collection="game", l10n_collection="l10n")
+    selected = iter([registry, other])
+    monkeypatch.setattr("app.api.knowledge_documents.get_knowledge_base_registry", lambda: next(selected))
+    rag = RAG()
+    await rag.index(chunks_to_corpus_entries(chunks, file=item))
+    outcomes = await asyncio.gather(*(
+        save_knowledge_document(
+            item.id, DocumentContentUpdate(content=f"# Entry\n\nVersion {n}", version=item.sha256), rag, SETTINGS
+        ) for n in range(2)
+    ), return_exceptions=True)
+    assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in outcomes) == 1
+    current = registry.get("game").files[0]
+    assert rag.points[0].payload["content"] in registry.source_path(current).read_text()
+
+
+@pytest.mark.parametrize("change", [None, {"disabled": "false"}, {"kb_type": "wrong"}, {"chunks": -1}, {"alias": 7}])
+def test_broken_knowledge_registry_fails_closed_before_an_edit(kb, change):
+    import json
+    from dataclasses import asdict
+
+    from app.services.knowledge_base_service import KnowledgeBaseError
+    registry, item, _, _ = kb
+    payload = None if change is None else {"version": 1, "files": [{**asdict(item), **change}]}
+    invalid = json.dumps(payload)
+    registry.path.write_text(invalid)
+    with pytest.raises(KnowledgeBaseError):
+        registry.get("game")
+    assert registry.path.read_text() == invalid

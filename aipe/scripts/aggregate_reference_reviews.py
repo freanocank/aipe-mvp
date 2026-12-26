@@ -272,11 +272,11 @@ def _validate_record(
         errors.append(
             f"title mismatch: {value.get('title')!r} != {source.get('title')!r}"
         )
-    for field in ("line_start", "line_end"):
-        if value.get(field) != source.get(field):
-            errors.append(
-                f"{field} mismatch: {value.get(field)!r} != {source.get(field)!r}"
-            )
+    errors.extend(
+        f"{field} mismatch: {value.get(field)!r} != {source.get(field)!r}"
+        for field in ("line_start", "line_end")
+        if value.get(field) != source.get(field)
+    )
     if not str(value.get("summary_zh") or "").strip():
         errors.append("summary_zh is empty")
     for field in ARRAY_FIELDS:
@@ -284,11 +284,7 @@ def _validate_record(
         if not isinstance(items, list):
             errors.append(f"{field} must be an array")
             continue
-        if field == "uncertainties":
-            required_evidence_items = items
-        else:
-            required_evidence_items = items
-        for index, item in enumerate(required_evidence_items):
+        for index, item in enumerate(items):
             if not isinstance(item, dict):
                 errors.append(f"{field}[{index}] must be an object")
                 continue

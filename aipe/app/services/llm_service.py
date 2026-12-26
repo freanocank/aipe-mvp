@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
@@ -31,6 +32,31 @@ logger = logging.getLogger(__name__)
 
 
 Message = dict[str, str]
+
+
+def _vectors(response: Any, count: int, dimensions: int | None) -> list[list[float]]:
+    """Validate the complete response before returning any vectors for indexing."""
+    items = getattr(response, "data", None)
+    if not isinstance(items, list) or len(items) != count:
+        raise TranslationError("Embedding 返回数量与输入不一致")
+    vectors: dict[int, list[float]] = {}
+    size = None
+    for item in items:
+        index = getattr(item, "index", None)
+        if type(index) is not int or not 0 <= index < count or index in vectors:
+            raise TranslationError("Embedding 返回序号重复、缺失或超出输入范围")
+        vector = getattr(item, "embedding", None)
+        if not isinstance(vector, list) or not vector:
+            raise TranslationError("Embedding 未返回有效向量")
+        if size is None:
+            size = len(vector)
+        if len(vector) != size or (dimensions is not None and size < dimensions):
+            raise TranslationError("Embedding 返回向量维度不一致或小于指定维度")
+        if any(type(value) not in (float, int) or not math.isfinite(value) for value in vector):
+            raise TranslationError("Embedding 包含非有限数值")
+        # Gateways may ignore the requested Matryoshka dimensions.
+        vectors[index] = vector[:dimensions]
+    return [vectors[i] for i in range(count)]
 
 
 class LLMService:
@@ -117,97 +143,80 @@ class LLMService:
             "temperature": self.settings.llm_temperature if temperature is None else temperature,
         }
 
-        last_exc: Exception | None = None
-        for attempt in range(retries):
+        try:
+            content = await self._call_provider(
+                operation="translate",
+                model=self.model,
+                max_attempts=retries,
+                request=lambda: self._create_completion(params, json_output=json_output),
+                validate=chat_content,
+            )
+        except ResponseValidationError as exc:
+            if json_output:
+                # The terminology workbench owns its bounded validation retries.
+                return ""
+            raise TranslationError("模型未返回完整有效的译文") from exc
+        return content.strip()
+
+    async def _call_provider[T](
+        self,
+        *,
+        operation: str,
+        model: str,
+        max_attempts: int,
+        request: Callable[[], Awaitable[Any]],
+        validate: Callable[[Any], T],
+    ) -> T:
+        """Keep the historical positive attempt cap. Zero disables retries only."""
+        max_attempts = max(1, max_attempts)
+        label = "Embedding" if operation == "embed_batch" else "LLM"
+        for attempt in range(1, max_attempts + 1):
             started = time.perf_counter()
             try:
-                resp = await self._create_completion(params, json_output=json_output)
+                response = await request()
+                result = validate(response)
+            except (ResponseValidationError, TranslationError):
                 self._log_provider_attempt(
-                    operation="translate",
-                    model=self.model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=200,
-                    response=resp,
+                    operation=operation, model=model, attempt=attempt, started=started,
+                    upstream_status=200, error_code="provider_invalid_response",
                 )
-                if json_output:
-                    try:
-                        return chat_content(resp).strip()
-                    except ResponseValidationError:
-                        # Let the workbench use its existing bounded validation retries.
-                        return ""
-                return (resp.choices[0].message.content or "").strip()
-            except RateLimitError as exc:
-                self._log_provider_attempt(
-                    operation="translate",
-                    model=self.model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=429,
-                    error_code="provider_rate_limited",
-                )
-                # 部分网关用 429 包装参数错误（如 InvalidParameter），重试无意义
-                if "InvalidParameter" in str(exc):
-                    raise TranslationError(f"[ERROR: AI_FAIL] LLM 参数错误: {exc}") from exc
-                last_exc = exc
-                wait = min(2 ** attempt, 32)
-                logger.warning("LLM rate limited (attempt %s/%s), sleep %ss", attempt + 1, retries, wait)
-                await asyncio.sleep(wait)
-            except APITimeoutError as exc:
-                self._log_provider_attempt(
-                    operation="translate",
-                    model=self.model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=None,
-                    error_code="provider_timeout",
-                )
-                last_exc = exc
-                logger.warning("LLM timeout (attempt %s/%s)", attempt + 1, retries)
-                await asyncio.sleep(2)
-            except APIStatusError as exc:
-                self._log_provider_attempt(
-                    operation="translate",
-                    model=self.model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=exc.status_code,
-                    error_code="provider_http_error",
-                )
-                last_exc = exc
-                if 500 <= exc.status_code < 600:
-                    logger.warning(
-                        "LLM 5xx (%s) (attempt %s/%s)", exc.status_code, attempt + 1, retries
-                    )
-                    await asyncio.sleep(2)
-                else:
-                    # 4xx（除 429）通常是请求/鉴权问题，重试无意义。
-                    raise TranslationError(f"[ERROR: AI_FAIL] LLM {exc.status_code}: {exc}") from exc
-            except APIConnectionError as exc:
-                self._log_provider_attempt(
-                    operation="translate",
-                    model=self.model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=None,
-                    error_code="provider_connection_error",
-                )
-                last_exc = exc
-                await asyncio.sleep(2)
+                raise
             except APIError as exc:
+                status = getattr(exc, "status_code", None)
+                limited = isinstance(exc, RateLimitError) or status == 429
+                if limited:
+                    code = "provider_rate_limited"
+                elif isinstance(exc, APITimeoutError):
+                    code = "provider_timeout"
+                elif isinstance(exc, APIConnectionError):
+                    code = "provider_connection_error"
+                elif isinstance(exc, APIStatusError):
+                    code = "provider_http_error"
+                else:
+                    code = "provider_api_error"
                 self._log_provider_attempt(
-                    operation="translate",
-                    model=self.model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=None,
-                    error_code="provider_api_error",
+                    operation=operation, model=model, attempt=attempt, started=started,
+                    upstream_status=status, error_code=code,
                 )
-                last_exc = exc
-                logger.warning("LLM APIError (attempt %s/%s): %s", attempt + 1, retries, exc)
-                await asyncio.sleep(2)
-
-        raise TranslationError(f"[ERROR: AI_FAIL] LLM 重试 {retries} 次仍失败: {last_exc}")
+                # Gateway error bodies can include customer text or credentials.
+                if limited and "InvalidParameter" in str(exc):
+                    raise TranslationError(f"[ERROR: AI_FAIL] {label} 参数错误") from exc
+                if status is not None and not limited and not 500 <= status < 600:
+                    raise TranslationError(f"[ERROR: AI_FAIL] {label} HTTP {status}") from exc
+                if attempt == max_attempts:
+                    if operation == "embed_batch" and isinstance(exc, APIConnectionError):
+                        raise EmbeddingUnavailableError(self._embedding_endpoint()) from exc
+                    raise TranslationError(
+                        f"[ERROR: AI_FAIL] {label} 尝试 {attempt} 次仍失败（{code}）"
+                    ) from exc
+                await asyncio.sleep(min(2 ** (attempt - 1), 32) if limited else 2)
+            else:
+                self._log_provider_attempt(
+                    operation=operation, model=model, attempt=attempt, started=started,
+                    upstream_status=200, response=response,
+                )
+                return result
+        raise RuntimeError("请求尝试次数无效")
 
     async def _create_completion(self, params: dict, *, json_output: bool):
         create = self._chat_client.chat.completions.create
@@ -360,6 +369,7 @@ class LLMService:
                 temperature=0.0,
                 max_tokens=20,
             )
+            content = chat_content(resp).strip()
             self._log_provider_attempt(
                 operation="classify",
                 model=self.model,
@@ -368,8 +378,8 @@ class LLMService:
                 upstream_status=200,
                 response=resp,
             )
-            return (resp.choices[0].message.content or "").strip()
-        except Exception as exc:
+            return content
+        except (APIError, OSError, RuntimeError, ValueError, AttributeError, IndexError, TypeError) as exc:
             self._log_provider_attempt(
                 operation="classify",
                 model=self.model,
@@ -378,7 +388,7 @@ class LLMService:
                 upstream_status=getattr(exc, "status_code", None),
                 error_code="provider_classification_failed",
             )
-            logger.warning("文本分类 LLM 调用失败: %s", exc)
+            logger.warning("文本分类 LLM 调用失败: %s", type(exc).__name__)
             return ""
 
     # ---------- embedding ----------
@@ -397,114 +407,31 @@ class LLMService:
         if not texts:
             return []
 
-        retries = self.settings.llm_max_retries
-        last_exc: Exception | None = None
-        for attempt in range(retries):
-            started = time.perf_counter()
-            try:
-                extra = {}
-                if self.settings.embedding_dimensions is not None:
-                    extra["dimensions"] = self.settings.embedding_dimensions
-                resp = await self._embed_client.embeddings.create(
-                    model=self.embedding_model,
-                    input=texts,
-                    **extra,
-                )
-                # 网关可能不保证返回顺序，按 ``index`` 字段重新排序。
-                ordered = sorted(resp.data, key=lambda d: d.index)
-                vecs = [list(d.embedding) for d in ordered]
-                # 部分第三方网关忽略 dimensions 参数，客户端侧补充截断
-                dim = self.settings.embedding_dimensions
-                if dim is not None and vecs and len(vecs[0]) > dim:
-                    vecs = [v[:dim] for v in vecs]
-                self._log_provider_attempt(
-                    operation="embed_batch",
-                    model=self.embedding_model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=200,
-                    response=resp,
-                )
-                return vecs
-            except RateLimitError as exc:
-                self._log_provider_attempt(
-                    operation="embed_batch",
-                    model=self.embedding_model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=429,
-                    error_code="provider_rate_limited",
-                )
-                if "InvalidParameter" in str(exc):
-                    raise TranslationError(f"[ERROR: AI_FAIL] Embedding 参数错误: {exc}") from exc
-                last_exc = exc
-                wait = min(2 ** attempt, 32)
-                logger.warning("Embedding rate limited (attempt %s/%s), sleep %ss", attempt + 1, retries, wait)
-                await asyncio.sleep(wait)
-            except APITimeoutError as exc:
-                self._log_provider_attempt(
-                    operation="embed_batch",
-                    model=self.embedding_model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=None,
-                    error_code="provider_timeout",
-                )
-                last_exc = exc
-                logger.warning("Embedding timeout (attempt %s/%s)", attempt + 1, retries)
-                await asyncio.sleep(2)
-            except APIStatusError as exc:
-                self._log_provider_attempt(
-                    operation="embed_batch",
-                    model=self.embedding_model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=exc.status_code,
-                    error_code="provider_http_error",
-                )
-                last_exc = exc
-                if 500 <= exc.status_code < 600:
-                    logger.warning("Embedding 5xx (%s) (attempt %s/%s)", exc.status_code, attempt + 1, retries)
-                    await asyncio.sleep(2)
-                else:
-                    raise TranslationError(f"[ERROR: AI_FAIL] Embedding {exc.status_code}: {exc}") from exc
-            except APIConnectionError as exc:
-                self._log_provider_attempt(
-                    operation="embed_batch",
-                    model=self.embedding_model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=None,
-                    error_code="provider_connection_error",
-                )
-                last_exc = exc
-                logger.warning("Embedding connection error (attempt %s/%s): %s", attempt + 1, retries, exc)
-                await asyncio.sleep(2)
-            except APIError as exc:
-                self._log_provider_attempt(
-                    operation="embed_batch",
-                    model=self.embedding_model,
-                    attempt=attempt + 1,
-                    started=started,
-                    upstream_status=None,
-                    error_code="provider_api_error",
-                )
-                last_exc = exc
-                logger.warning("Embedding APIError (attempt %s/%s): %s", attempt + 1, retries, exc)
-                await asyncio.sleep(2)
-
-        if isinstance(last_exc, APIConnectionError):
-            raise EmbeddingUnavailableError(self._embedding_endpoint()) from last_exc
-        raise TranslationError(f"[ERROR: AI_FAIL] Embedding 重试 {retries} 次仍失败: {last_exc}")
+        dimensions = self.settings.embedding_dimensions
+        extra = {"dimensions": dimensions} if dimensions is not None else {}
+        return await self._call_provider(
+            operation="embed_batch",
+            model=self.embedding_model,
+            max_attempts=self.settings.llm_max_retries,
+            request=lambda: self._embed_client.embeddings.create(
+                model=self.embedding_model, input=texts, **extra,
+            ),
+            validate=lambda response: _vectors(response, len(texts), dimensions),
+        )
 
     def _embedding_endpoint(self) -> str:
         """返回可安全展示的 Embedding 服务地址（不含路径、认证信息或查询参数）。"""
         configured = self.settings.embedding_base_url or self.settings.llm_base_url
         if not configured:
             return "https://api.openai.com"
-        parsed = urlsplit(configured)
-        if parsed.scheme and parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}"
+        try:
+            parsed = urlsplit(configured)
+            if parsed.scheme and parsed.hostname:
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                port = f":{parsed.port}" if parsed.port is not None else ""
+                return f"{parsed.scheme}://{host}{port}"
+        except ValueError:
+            pass
         return "<invalid EMBEDDING_BASE_URL>"
 
     # ---------- lifecycle ----------

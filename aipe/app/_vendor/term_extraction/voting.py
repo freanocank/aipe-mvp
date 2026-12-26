@@ -57,9 +57,7 @@ def _record_matches(item, record):
     if not text_span(term, record.source):
         return False
     quote = (item.get("source_quote") or "").strip()
-    if quote and (not text_span(quote, record.source) or not text_span(term, quote)):
-        return False
-    return True
+    return not quote or bool(text_span(quote, record.source) and text_span(term, quote))
 
 
 def _unambiguous_record(term, records, source_quote=""):
@@ -114,7 +112,6 @@ def normalize_response_terms(response, records, repair_rows=False, drop_unmatche
             and (indexed is None or indexed.row_id != record.row_id)
         )
         if record is not None and ((row_id and record.row_id != row_id) or index_repaired):
-            item = {**item, "row_id": record.row_id}
             repairs.append((term, row_id or f"source_index={source_index}", record.row_id))
         if record is None:
             if drop_unmatched and (not row_id or row_id in known_rows):
@@ -123,9 +120,7 @@ def normalize_response_terms(response, records, repair_rows=False, drop_unmatche
             if not row_id and source_index is None:
                 raise ResponseValidationError("提取响应缺少 source_index/source_quote，无法核对来源行")
             raise ResponseValidationError(f"{response.get('custom_id', '')}: 术语未命中指定来源行")
-        if not item.get("row_id"):
-            item = {**item, "row_id": record.row_id}
-        kept.append(item)
+        kept.append({**item, "row_id": record.row_id})
     parsed = {**parsed, "terms": kept}
     response["extracted_terms"] = parsed
     if repairs:

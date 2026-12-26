@@ -12,6 +12,7 @@ from qdrant_client import AsyncQdrantClient, models
 
 from app.config import Settings
 from app.services.rag_service import _to_sparse
+from app.services.search_budget import bounded_search, query_points_with_retry
 
 VECTOR_NAME = "sparse"
 
@@ -55,6 +56,7 @@ class ReferenceCorpusService:
             self._client_instance = None
             self._client_loop = None
 
+    @bounded_search
     async def search(
         self,
         query: str,
@@ -94,7 +96,8 @@ class ReferenceCorpusService:
             else None
         )
 
-        response = await self._client.query_points(
+        response = await query_points_with_retry(
+            self._client,
             collection_name=collection,
             query=_to_sparse(query),
             using=VECTOR_NAME,

@@ -36,6 +36,8 @@ def isolated_runtime(tmp_path, monkeypatch):
     也不该把覆盖状态（内存 + 落盘）泄漏给下一个测试。
     """
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    # Keep the whitelist checks independent of the real integration test endpoint.
+    monkeypatch.setenv("QDRANT_HOST", "localhost")
     monkeypatch.setenv("CONFIG_ADMIN_TOKEN", ADMIN_TOKEN)
     for key in runtime_config.ALLOWED_KEYS:
         monkeypatch.delenv(key, raising=False)
@@ -328,7 +330,7 @@ class FakeCompletions:
             message = _Message()
 
         class _Response:
-            choices = [_Choice()]
+            choices = (_Choice(),)
             usage = None
 
         return _Response()
@@ -385,3 +387,80 @@ async def test_explicit_vision_model_still_wins():
     await service.analyze_image_bytes(b"png")
 
     assert client.completions.calls[0]["model"] == "qwen-vl-max"
+
+
+def test_clearing_multiple_updates_restores_absent_values_too(isolated_runtime, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_MODEL", "env-embedding")
+    with TestClient(app) as client:
+        assert _put(client, {"LLM_MODEL": "first", "EMBEDDING_MODEL": "first-embedding"}).is_success
+        assert _put(client, {"WEB_SEARCH_ENABLED": True}).is_success
+        assert _put(client, {"LLM_MODEL": "last", "EMBEDDING_MODEL": "last-embedding"}).is_success
+        body = _remove(client).json()
+        assert "LLM_MODEL" not in os.environ
+        assert "WEB_SEARCH_ENABLED" not in os.environ
+        assert body["provenance"]["LLM_MODEL"] == "default"
+        assert body["values"]["LLM_MODEL"] == "gpt-4o"
+        assert body["values"]["EMBEDDING_MODEL"] == "env-embedding"
+
+
+@pytest.mark.parametrize("content", [None, "{", '{"LLM_MODEL":"a","LLM_MODEL":"b"}', '{"LLM_TIMEOUT":24}'])
+def test_reloading_overrides_removes_no_longer_persisted_keys(isolated_runtime, content):
+    runtime_config.set_overrides({"LLM_MODEL": "old"})
+    path = isolated_runtime / OVERRIDE_FILE
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    runtime_config.load_and_apply_on_startup()
+    assert "LLM_MODEL" not in os.environ
+    assert get_settings().llm_model == "gpt-4o"
+    assert runtime_config.config_snapshot()["provenance"]["LLM_MODEL"] == "default"
+
+
+def test_config_snapshot_never_removes_live_overrides_to_compute_provenance(isolated_runtime, monkeypatch):
+    runtime_config.set_overrides({"LLM_MODEL": "active"})
+    actual = os.environ
+    events = []
+
+    class Observed(dict):
+        def pop(self, name, default=None):
+            events.append(name)
+            return super().pop(name, default)
+
+        def __setitem__(self, name, value):
+            events.append(name)
+            return super().__setitem__(name, value)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "environ", Observed(actual))
+        response = runtime_config.config_snapshot()
+    assert response["values"]["LLM_MODEL"] == "active"
+    assert "LLM_MODEL" not in events
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("LLM_TEMPERATURE", "nan"), ("LLM_TIMEOUT", float("nan")),
+    ("LLM_MAX_RETRIES", "--1"), ("EMBEDDING_DIMENSIONS", "²"),
+    ("EMBEDDING_DIMENSIONS", "8" * 5000), ("LLM_TIMEOUT", 10 ** 400),
+    ("LLM_BASE_URL", "https://"), ("EMBEDDING_BASE_URL", "http://bad host/v1"),
+    ("LLM_BASE_URL", "https://example.test:99999/v1"),
+    ("LLM_BASE_URL", "https://example.test:invalid/v1"),
+    ("LLM_MODEL", "bad\x00model"), ("LLM_API_KEY", "key\nbroken"),
+], ids=["nan-string", "nan", "sign", "non-decimal", "huge-digits", "huge-float", "no-host", "space",
+        "port-range", "port-type", "nul", "line-break"])
+def test_invalid_runtime_values_never_reach_storage_or_environment(isolated_runtime, key, value):
+    with pytest.raises(runtime_config.ConfigValueInvalid):
+        runtime_config.validate_values({"LLM_MODEL": "keep", key: value})
+    assert not (isolated_runtime / OVERRIDE_FILE).exists()
+    assert "LLM_MODEL" not in os.environ
+
+
+def test_config_duplicate_json_is_rejected_before_replacement(isolated_runtime):
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/v1/config", headers={"X-Admin-Token": ADMIN_TOKEN, "Content-Type": "application/json"},
+            content='{"values":{"LLM_MODEL":"before","LLM_MODEL":"after"}}',
+        )
+        assert response.status_code == 422 and "before" not in response.text
+        assert not (isolated_runtime / OVERRIDE_FILE).exists()
+        assert get_settings().llm_model == "gpt-4o"

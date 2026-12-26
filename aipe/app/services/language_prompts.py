@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from app.services.languages import normalize_language_code
+from app.services.languages import LanguageContractError, normalize_language_code
+
+
+def prompt_line(value: str) -> str:
+    """Keep an input cell within one physical prompt line."""
+    if any(c in value for c in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        return (json.dumps(value, ensure_ascii=False).replace("\x85", "\\u0085")
+                .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+    return value
+
 
 LANGUAGE_PROMPT_TEMPLATES: dict[str, tuple[str, ...]] = {
     "en": (
@@ -87,9 +97,9 @@ def normalize_language_preferences(
         normalize_language_code(code, field_name="target_langs")
         for code in target_langs
     )
-    provided = raw or {}
+    provided = {} if raw is None else raw
     if not isinstance(provided, Mapping):
-        raise ValueError("language_preferences 必须是按目标语言组织的对象")
+        raise LanguageContractError("invalid_language_preferences", "language_preferences 必须是按目标语言组织的对象")
     unknown_targets = set(provided) - set(targets)
     if unknown_targets:
         raise ValueError(
@@ -102,7 +112,7 @@ def normalize_language_preferences(
         defaults = dict(DEFAULT_LANGUAGE_PREFERENCES.get(code, {"register": "neutral"}))
         values = provided.get(code, {})
         if not isinstance(values, Mapping):
-            raise ValueError(f"language_preferences.{code} 必须是对象")
+            raise LanguageContractError("invalid_language_preferences", f"language_preferences.{code} 必须是对象")
         allowed = _ALLOWED.get(code, {"register": {"neutral", "formal", "casual"}})
         unknown_keys = set(values) - set(allowed)
         if unknown_keys:

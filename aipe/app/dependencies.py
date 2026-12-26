@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException, Request
 
 from app.config import Settings, get_settings
 from app.services.batch_processor import BatchProcessor
@@ -12,6 +12,7 @@ from app.services.project_service import (
     ProjectResourceManager,
     get_project_resource_manager,
 )
+from app.services.rag_library_service import RAGLibraryRegistry
 from app.services.rag_service import (
     RAGService,
     close_rag_service,
@@ -32,6 +33,23 @@ from app.services.vision_service import VisionService
 from app.services.web_search_service import WebSearchService
 
 SettingsDep = Depends(get_settings)
+
+
+def check_collection_binding(registry: RAGLibraryRegistry, collection: str) -> None:
+    """Call under the collection lease. Search and automatic adoption exclude deleted libraries."""
+    if collection in registry.deleted_collections():
+        raise HTTPException(409, detail={
+            "code": "rag_collection_deleted",
+            "message": "该语料库已删除，请使用新的集合名称",
+        })
+
+
+async def check_upload_fields(request: Request) -> None:
+    """Each AIPE upload accepts one file and scalar options. Do not silently pick the last one."""
+    # FastAPI has cached the parsed form before resolving the upload dependencies.
+    for fields in (request.query_params, await request.form()):
+        if len(fields) != len(fields.multi_items()):
+            raise HTTPException(422, detail="上传请求包含重复字段，请逐个文件提交并核对参数")
 
 
 @lru_cache
@@ -172,6 +190,7 @@ async def close_runtime_services() -> None:
 
 __all__ = [
     "BatchProcessor",
+    "ChatService",
     "LLMService",
     "ProjectResourceManager",
     "RAGService",
@@ -183,9 +202,11 @@ __all__ = [
     "TranslationPipeline",
     "VisionService",
     "WebSearchService",
+    "check_upload_fields",
+    "close_runtime_services",
     "get_batch_processor",
-    "get_llm_service",
     "get_chat_service",
+    "get_llm_service",
     "get_project_resource_manager",
     "get_rag_service",
     "get_reference_corpus_service",
@@ -195,7 +216,5 @@ __all__ = [
     "get_translation_pipeline",
     "get_vision_service",
     "get_web_search_service",
-    "ChatService",
     "reset_runtime_caches",
-    "close_runtime_services",
 ]

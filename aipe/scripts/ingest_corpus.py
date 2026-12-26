@@ -20,18 +20,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import time
 from pathlib import Path
 
-import pandas as pd
-
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.dependencies import get_llm_service
 from app.schemas.rag import CorpusEntry
-from app.services.rag_service import RAGService
 from app.services.languages import resolve_optional_language_pair
+from app.services.rag_service import RAGService, corpus_identity
+from app.utils.file_parser import parse_corpus_file
+from app.utils.text_utils import read_strict_json
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,60 +47,24 @@ DEFAULT_CHUNK_SIZE = 500       # 每个并发任务覆盖的语料条数（内�
 DEFAULT_CONCURRENCY = 4        # 同时进行的 chunk 任务数
 
 
-_STATUS_ALIASES = {"状态", "status", "审校状态", "review_status", "state", "级别"}
-
-
-def _read_corpus(path: Path) -> list[CorpusEntry]:
-    if not path.exists():
-        raise SystemExit(f"语料文件不存在: {path}")
-    logger.info("读取语料: %s", path)
-    df = pd.read_excel(path, dtype=str)
-    if df.shape[1] < 2:
-        raise SystemExit(f"语料至少需要 2 列，实际 {df.shape[1]} 列")
-
-    src_col, tgt_col = df.columns[0], df.columns[1]
-    if "原文" in df.columns and "译文" in df.columns:
-        src_col, tgt_col = "原文", "译文"
-
-    # 找 status 列（大小写不敏感）
-    col_norm = {str(c).strip().lower(): str(c) for c in df.columns}
-    status_col: str | None = next(
-        (col_norm[a.lower()] for a in _STATUS_ALIASES if a.lower() in col_norm), None
-    )
-    if status_col:
-        logger.info("检测到审校状态列: %s", status_col)
-
-    entries: list[CorpusEntry] = []
-    skipped = 0
-    for _, row in df.iterrows():
-        src = _clean(row.get(src_col))
-        tgt = _clean(row.get(tgt_col))
-        if not src or not tgt:
-            skipped += 1
-            continue
-        st = _clean(row.get(status_col)) if status_col else None
-        entries.append(CorpusEntry(source=src, target=tgt, status=st or None))
-    logger.info("语料解析完成: total=%d skipped(empty)=%d", len(entries), skipped)
-    return entries
-
-
-def _clean(v) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, float) and pd.isna(v):
-        return ""
-    s = str(v).strip()
-    return "" if s.lower() == "nan" else s
+def _read_corpus(
+    path: Path, *, source_lang: str | None = None, target_lang: str | None = None,
+) -> list[CorpusEntry]:
+    rows = parse_corpus_file(path, source_lang=source_lang, target_lang=target_lang)
+    logger.info("语料解析完成: total=%d", len(rows))
+    return [CorpusEntry(**row) for row in rows]
 
 
 def _load_progress(path: Path) -> dict:
     if not path.exists():
         return {"completed_offset": 0, "indexed": 0}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        logger.warning("进度文件解析失败，重置: %s", path)
-        return {"completed_offset": 0, "indexed": 0}
+        state = read_strict_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取 --progress 文件: {path}") from exc
+    if not isinstance(state, dict) or not {"completed_offset", "indexed"} <= state.keys():
+        raise ValueError(f"--progress 文件结构无效: {path}")
+    return state
 
 
 def _save_progress(path: Path, state: dict) -> None:
@@ -111,106 +76,143 @@ def _save_progress(path: Path, state: dict) -> None:
 
 async def _run(args: argparse.Namespace) -> None:
     source_lang, target_lang = resolve_optional_language_pair(args.source_lang, args.target_lang)
-    settings = get_settings()
-    llm_svc = get_llm_service()
-    svc = RAGService(settings, llm_svc)
-
-    if args.reset:
-        logger.warning("--reset 启用：将删除并重建 collection=%s", svc.collection)
-        await svc.reset_collection()
-
-    entries = _read_corpus(args.corpus)
-    if args.offset:
-        entries = entries[args.offset :]
-    if args.limit:
-        entries = entries[: args.limit]
-    total = len(entries)
-    if total == 0:
-        logger.info("无可入库条目，退出")
-        await svc.aclose()
+    if args.chunk_size <= 0 or args.concurrency <= 0:
+        raise ValueError("--chunk-size 和 --concurrency 必须大于零")
+    if args.offset < 0 or args.limit < 0:
+        raise ValueError("--offset 和 --limit 不能为负数")
+    if args.corpus.resolve() in {args.progress.resolve(), args.progress.with_suffix(args.progress.suffix + ".tmp").resolve()}:
+        raise ValueError("--progress 及其临时文件不能与 --corpus 指向同一路径")
+    entries = _read_corpus(args.corpus, source_lang=source_lang, target_lang=target_lang)
+    entries = entries[args.offset : args.offset + args.limit if args.limit else None]
+    if not entries:
+        logger.info("无可入库条目，保留现有语料库和进度")
         return
 
+    settings = get_settings()
+    svc = RAGService(settings, get_llm_service())
+    try:
+        await _ingest(args, entries, svc, source_lang, target_lang, settings=settings)
+    finally:
+        await svc.aclose()
+
+
+async def _ingest(
+    args: argparse.Namespace,
+    entries: list[CorpusEntry],
+    svc: RAGService,
+    source_lang: str | None,
+    target_lang: str | None,
+    *,
+    settings: Settings | None = None,
+) -> None:
+    settings = settings or svc.settings
+    # A collection name alone cannot identify the destination. Do not persist
+    # credentials, URLs or model gateway parameters in human-readable progress.
+    destination = (
+        settings.qdrant_host, settings.qdrant_port,
+        settings.embedding_base_url or settings.llm_base_url,
+        settings.embedding_model, settings.embedding_dimensions,
+    )
+    total = len(entries)
+    digest = hashlib.sha256()
+    for entry in entries:
+        digest.update(entry.model_dump_json().encode())
+    context = {
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "collection": svc.collection,
+        "destination_digest": hashlib.sha256(json.dumps(destination).encode()).hexdigest(),
+        "corpus_digest": digest.hexdigest(),
+        "total": total,
+    }
     progress_path = args.progress
-    state = _load_progress(progress_path)
-    if args.reset:
-        state = {"completed_offset": 0, "indexed": 0}
-    start_offset: int = int(state.get("completed_offset", 0))
-    cumulative_indexed: int = int(state.get("indexed", 0))
-    if start_offset and (state.get("source_lang"), state.get("target_lang")) != (source_lang, target_lang):
-        await svc.aclose()
-        raise ValueError("进度文件缺少语言对或语言对不一致，请检查旧库并另选 --progress")
-    if start_offset >= total:
-        logger.info("进度文件显示已全部完成 (%d/%d)，使用 --reset 可重跑", start_offset, total)
-        await svc.aclose()
+    state = {"completed_offset": 0, "indexed": 0} if args.reset else _load_progress(progress_path)
+    start_offset = state["completed_offset"]
+    if (type(start_offset) is not int or not 0 <= start_offset <= total
+            or type(state["indexed"]) is not int or state["indexed"] != start_offset):
+        raise ValueError("--progress 已完成条数无效")
+    if start_offset:
+        context["revision"] = svc.revisions.snapshot((svc.collection,)).get(svc.collection)
+        if not context["revision"] or any(state.get(k) != v for k, v in context.items()):
+            raise ValueError("进度与语料、语言对、目标库或向量模型不匹配，请另选 --progress")
+    if start_offset == total:
+        logger.info("进度文件显示已全部完成 (%d/%d)", start_offset, total)
         return
     if start_offset:
         logger.info("从断点继续: offset=%d / total=%d", start_offset, total)
 
-    chunk_size = max(1, args.chunk_size)
-    sem = asyncio.Semaphore(max(1, args.concurrency))
-    progress_lock = asyncio.Lock()
+    # Bind the watermark to this write session even if the next batch fails.
+    with svc.revisions.writing(svc.collection, expected=context.get("revision")) as revision:
+        context["revision"] = revision
+        _save_progress(progress_path, {**context, "completed_offset": start_offset, "indexed": start_offset})
+        if args.reset:
+            logger.warning("--reset 启用：将删除并重建 collection=%s", svc.collection)
+            await svc.reset_collection()
+        await _index_remaining(args, entries, svc, context, start_offset)
 
-    # chunk_indexed[i]=已成功条数；chunk_done[i]=布尔
-    pending = list(range(start_offset, total, chunk_size))
-    completed_status: dict[int, int] = {}  # offset -> indexed_count
 
+async def _index_remaining(
+    args: argparse.Namespace,
+    entries: list[CorpusEntry],
+    svc: RAGService,
+    context: dict,
+    start_offset: int,
+) -> None:
+    source_lang, target_lang = context["source_lang"], context["target_lang"]
+    total = len(entries)
+    chunk_size = args.chunk_size
+    # Two parallel chunks may update the same point. Apply the last row's
+    # metadata consistently without changing the file offsets used to resume.
+    latest = {corpus_identity(row, source_lang, target_lang): row for row in entries}
+    offsets = range(start_offset, total, chunk_size)
+    pending = iter(offsets)
+    completed: set[int] = set()
+    watermark = start_offset
     t0 = time.monotonic()
 
-    async def _process_chunk(off: int) -> None:
-        chunk = entries[off : off + chunk_size]
-        async with sem:
+    async def worker() -> None:
+        nonlocal watermark
+        for off in pending:
+            chunk = [latest[corpus_identity(row, source_lang, target_lang)] for row in entries[off:off + chunk_size]]
             try:
                 indexed = await svc.index(chunk, source_lang=source_lang, target_lang=target_lang)
+                if indexed != len(chunk):
+                    raise RuntimeError(f"入库数量不符 {indexed}/{len(chunk)}")
             except Exception as exc:
-                logger.error("chunk@%d 入库失败: %s", off, exc)
+                logger.error("chunk@%d 入库失败: %s", off, type(exc).__name__)
                 raise
-        async with progress_lock:
-            completed_status[off] = indexed
-            # 推进 watermark：按顺序找到第一个未完成的 offset
-            nonlocal start_offset, cumulative_indexed
-            wm = start_offset
-            while wm in completed_status:
-                cumulative_indexed += completed_status.pop(wm)
-                wm += chunk_size
-            start_offset = wm
-            _save_progress(
-                progress_path,
-                {
-                    "completed_offset": min(start_offset, total),
-                    "indexed": cumulative_indexed,
-                    "source_lang": source_lang,
-                    "target_lang": target_lang,
-                    "total": total,
-                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                },
-            )
-            done_pct = min(start_offset, total) / total * 100
+            # Only persist a contiguous prefix. No await between the update and save.
+            completed.add(off)
+            if off != watermark:
+                continue
+            while watermark in completed:
+                completed.remove(watermark)
+                watermark = min(watermark + chunk_size, total)
+            _save_progress(args.progress, {
+                "completed_offset": watermark, "indexed": watermark, **context,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            })
             elapsed = time.monotonic() - t0
-            rate = (start_offset - int(state.get("completed_offset", 0))) / max(elapsed, 1e-6)
-            eta_s = max(0, (total - start_offset) / max(rate, 1e-6))
+            rate = (watermark - start_offset) / max(elapsed, 1e-6)
             logger.info(
-                "进度 %d/%d (%.1f%%) | indexed=%d | rate=%.1f/s | elapsed=%ds eta=%ds",
-                min(start_offset, total),
-                total,
-                done_pct,
-                cumulative_indexed,
-                rate,
-                int(elapsed),
-                int(eta_s),
+                "进度 %d/%d (%.1f%%) | rate=%.1f/s | elapsed=%ds eta=%ds",
+                watermark, total, watermark / total * 100, rate, int(elapsed),
+                int((total - watermark) / max(rate, 1e-6)),
             )
 
-    # 让 _ensure_collection 先跑一次，避免并发任务里抢 lock 时第一个 embed 探测失败放大错误
-    await svc._ensure_collection(svc.collection)  # noqa: SLF001  脚本场景下允许访问
-
+    await svc._ensure_collection(svc.collection)
+    tasks = [asyncio.create_task(worker()) for _ in range(min(len(offsets), args.concurrency))]
     try:
-        await asyncio.gather(*(_process_chunk(off) for off in pending))
+        await asyncio.gather(*tasks)
     finally:
-        await svc.aclose()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     logger.info(
         "全部完成: total=%d indexed=%d elapsed=%ds",
         total,
-        cumulative_indexed,
+        watermark,
         int(time.monotonic() - t0),
     )
 

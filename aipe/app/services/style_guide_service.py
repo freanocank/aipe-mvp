@@ -10,19 +10,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 
 from app.errors import StyleGuideError
 from app.utils.file_parser import parse_style_guide_bytes
+from app.utils.text_utils import checked_text
 
 logger = logging.getLogger(__name__)
 
 
-class ContentType(str, Enum):
+class ContentType(StrEnum):
     """风格指南中定义的 20 种游戏文本类型。"""
     UI = "UI文本"
     STORY = "剧情"
@@ -61,7 +63,7 @@ def resolve_content_type(hint: str | None) -> ContentType | None:
     )
 
 
-class ContentTypeMode(str, Enum):
+class ContentTypeMode(StrEnum):
     FUNCTIONAL = "functional"
     CONTEXTUAL = "contextual"
     NEUTRAL = "neutral"
@@ -147,7 +149,12 @@ class StyleGuideService:
 
     def load(self, content: str, filename: str | None = None) -> None:
         """加载已解析的风格指南正文。再次调用会整体覆盖（MVP 不支持增量）。"""
-        text = content.strip()
+        try:
+            text = checked_text(content).strip()
+            if filename is not None:
+                checked_text(filename)
+        except ValueError as exc:
+            raise StyleGuideError("风格指南内容或文件名无效") from exc
         if not text:
             raise StyleGuideError("风格指南内容为空")
         self._rules = text
@@ -208,6 +215,10 @@ class StyleGuideService:
     @property
     def loaded_at(self) -> datetime | None:
         return self._loaded_at
+
+    @property
+    def version(self) -> str:
+        return hashlib.sha256(self._rules.encode("utf-8")).hexdigest()
 
     def get_rules(self) -> str:
         """返回风格指南正文（未加载时为空字符串）。"""

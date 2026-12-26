@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import secrets
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 
 from app.config import get_settings
 from app.schemas.config import ConfigResponse, ConfigUpdateRequest
@@ -27,6 +27,7 @@ from app.services.runtime_config import (
     config_snapshot,
     set_overrides,
 )
+from app.utils.text_utils import read_strict_json
 
 router = APIRouter(tags=["config"])
 
@@ -80,9 +81,14 @@ async def read_config() -> ConfigResponse:
 @router.put("/config", response_model=ConfigResponse, summary="更新运行时配置（热更新）")
 async def update_config(
     req: ConfigUpdateRequest,
+    request: Request,
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
 ) -> ConfigResponse:
     _require_admin_token(x_admin_token)
+    try:
+        read_strict_json(await request.body())
+    except ValueError as exc:
+        raise HTTPException(422, detail="配置含重复字段或无效的 JSON 值") from exc
     try:
         set_overrides(req.values)
     except ConfigKeyNotAllowed as exc:

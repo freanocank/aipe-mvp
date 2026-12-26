@@ -13,7 +13,6 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-
 WORD_RE = re.compile(r"\b[A-Za-z]+(?:[’'][A-Za-z]+)?\b")
 SENTENCE_RE = re.compile(r"(?<=[.!?…])\s+")
 
@@ -235,8 +234,8 @@ def _chapter_style(chapter: dict[str, Any]) -> dict[str, Any]:
     sentence_words = [len(WORD_RE.findall(sentence)) for sentence in sentences]
     dialogue = [line for line in prose if line.startswith(("“", '"'))]
     first_person = [line for line in prose if re.search(r"\b(I|I’m|I’ve|I’ll|me|my|mine)\b", line)]
-    past_markers = sum(len(re.findall(r"\b(?:was|were|had|did|said|asked|looked|walked|felt|saw)\b", line, re.I)) for line in prose)
-    present_markers = sum(len(re.findall(r"\b(?:am|is|are|have|do|say|ask|look|walk|feel|see)\b", line, re.I)) for line in prose)
+    past_markers = sum(len(re.findall(r"\b(?:was|were|had|did|said|asked|looked|walked|felt|saw)\b", line, re.IGNORECASE)) for line in prose)
+    present_markers = sum(len(re.findall(r"\b(?:am|is|are|have|do|say|ask|look|walk|feel|see)\b", line, re.IGNORECASE)) for line in prose)
     return {
         "chapter_number": chapter["chapter_number"],
         "title": chapter["title"],

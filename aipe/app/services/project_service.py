@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -9,10 +10,11 @@ import shutil
 import unicodedata
 import uuid
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from functools import lru_cache
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from functools import lru_cache, wraps
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from app.config import get_settings
@@ -26,15 +28,27 @@ from app.services.languages import (
 from app.services.style_guide_service import StyleGuideService
 from app.services.terminology_service import TerminologyService
 from app.utils.file_parser import parse_style_guide_bytes, parse_terminology_file
+from app.utils.text_utils import (
+    PRINTF_PATTERN,
+    checked_text,
+    parse_tag_rules,
+    read_strict_json,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TAG_RULES = (
+_LEGACY_DEFAULT_TAG_RULES = (
     r"<[^<>]+>",
     r"\{[^{}]*\}",
     r"%(?:\d+\$)?[a-zA-Z]",
     r"\[[^\[\]]+\]",
     r"#(?:G|C|H|R|Y)(?:\d+)?|#E(?![A-Fa-f0-9]{5})",
+)
+DEFAULT_TAG_RULES = (
+    _LEGACY_DEFAULT_TAG_RULES[0],
+    r"\$?\{[^{}]*\}",
+    PRINTF_PATTERN + r"|%(?:\d+\$)?[a-zA-Z](?![a-zA-Z])",
+    *_LEGACY_DEFAULT_TAG_RULES[3:],
 )
 
 PUNCTUATION_CONVERSION_CJK_CORNER_TO_SQUARE = "cjk_corner_to_square"
@@ -43,8 +57,19 @@ SUPPORTED_PUNCTUATION_CONVERSIONS = frozenset(
 )
 
 
+_LEGACY_TABLE = "原项目术语表（历史上传）"
+
+
 class ProjectProfileError(RuntimeError):
     pass
+
+
+class TerminologyTableNotFound(ProjectProfileError):
+    """The project exists but has no registration for the given alias."""
+
+
+class StyleGuideVersionConflict(ProjectProfileError):
+    """The caller edited an older revision of this project's style guide."""
 
 
 class ProjectNameConflict(ProjectProfileError):
@@ -117,7 +142,20 @@ class ProjectProfile:
     language_preferences: dict[str, dict[str, str]] | None = None
 
 
+def _read_profile(path: Path) -> dict[str, Any]:
+    """Use the same lossless parser before both reads and read-modify-write operations."""
+    try:
+        document = read_strict_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ProjectProfileError(f"project profile 读取失败: {path}: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ProjectProfileError(f"project profile 必须是对象: {path}")
+    return document
+
+
 def _resolve_asset(profile_dir: Path, value: str | None) -> Path | None:
+    if value is not None and not isinstance(value, str):
+        raise ProjectProfileError("项目资源路径必须是字符串")
     if not value:
         return None
     p = Path(value)
@@ -304,7 +342,7 @@ def _parse_context_contract(
                 f"module_context_views 声明非法: {profile_path}: {module_id!r}"
             )
         refs = view.get("capabilities", [])
-        if not isinstance(refs, list) or any(ref not in capabilities for ref in refs):
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in capabilities for ref in refs):
             raise ProjectProfileError(
                 f"module_context_views 引用了未声明 capability: {profile_path}: {module_id}"
             )
@@ -338,26 +376,10 @@ def _normalize_lang_code(value: Any) -> str:
 
 
 def validate_tag_rules(value: Any) -> tuple[str, ...]:
-    """Validate the portable regex subset used by both editor and API."""
-    if not isinstance(value, list) or not 1 <= len(value) <= 20:
-        raise ProjectProfileError("tag_rules 必须是包含 1 至 20 条规则的数组")
-    rules: list[str] = []
-    for rule in value:
-        if not isinstance(rule, str) or not rule or len(rule) > 500:
-            raise ProjectProfileError("Tag 正则不能为空且长度不能超过 500 个字符")
-        if (
-            "(?P" in rule or "\\k<" in rule or "(?#" in rule or "(?>" in rule
-            or "(?(" in rule or re.search(r"\(\?[aiLmsux-]", rule) or re.search(r"\\[AZ]", rule)
-        ):
-            raise ProjectProfileError(f"Tag 正则 {rule!r} 使用了前后端不兼容的语法")
-        try:
-            pattern = re.compile(rule)
-        except re.error as exc:
-            raise ProjectProfileError(f"无效 Tag 正则 {rule!r}: {exc}") from exc
-        if pattern.search("") is not None:
-            raise ProjectProfileError(f"Tag 正则 {rule!r} 不可匹配空字符串")
-        rules.append(rule)
-    return tuple(rules)
+    try:
+        return parse_tag_rules(value)
+    except ValueError as exc:
+        raise ProjectProfileError(str(exc)) from exc
 
 
 def validate_punctuation_conversions(value: Any) -> tuple[str, ...]:
@@ -378,28 +400,116 @@ def validate_punctuation_conversions(value: Any) -> tuple[str, ...]:
     return tuple(normalized)
 
 
+_FileVersion = bytes | None
+_ResourceVersion = tuple[ProjectProfile, tuple[tuple[Path, _FileVersion], ...]]
+
+
+def _file_version(path: Path) -> _FileVersion:
+    """Equal-length edits can share an inode and mtime within one filesystem tick."""
+    try:
+        if not S_ISREG(path.stat().st_mode):
+            raise ProjectProfileError(f"项目资源不是普通文件: {path}")
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").digest()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ProjectProfileError(f"无法读取项目文件: {path}: {exc}") from exc
+
+
+def _resource_version(profile: ProjectProfile, paths: Sequence[Path]) -> _ResourceVersion:
+    return profile, tuple((path, _file_version(path)) for path in paths)
+
+
+def _registered_paths(profile: ProjectProfile, *, exclude: str | None = None) -> Iterator[Path]:
+    """Files named by this profile, including references outside its directory."""
+    fields = {
+        "terminology": profile.terminology_path,
+        "style_guide": profile.style_guide_path,
+        "prompt_notes": profile.prompt_notes_path,
+        "checks": profile.checks_path,
+        "confirmed_rules": profile.confirmed_rules_path,
+    }
+    for name, path in fields.items():
+        if name != exclude and path is not None:
+            yield path.resolve()
+    for _, path in profile.terminology_tables:
+        yield path.resolve()
+    for asset in profile.assets.values():
+        if asset.path:
+            yield asset.path.resolve()
+
+
+def _other_project_paths(profile: ProjectProfile, projects: list[tuple[str, ProjectProfile]]) -> Iterator[Path]:
+    for _, other in projects:
+        if other.profile_dir != profile.profile_dir:
+            yield other.profile_dir.resolve()
+            yield from _registered_paths(other)
+
+
+def collection_in_use_by_others(
+    projects: list[tuple[str, ProjectProfile]],
+    project_id: str,
+    collection: str,
+    library_id: str | None = None,
+) -> bool:
+    """Default, reference and manually subscribed collections all count as dependencies."""
+    return any(
+        other_id != project_id and (
+            profile.qdrant_collection == collection
+            or profile.reference_qdrant_collection == collection
+            or (library_id is not None and library_id in (profile.rag_library_ids or ()))
+        )
+        for other_id, profile in projects
+    )
+
+
+def project_files_in_use(profile: ProjectProfile, projects: list[tuple[str, ProjectProfile]]) -> bool:
+    """Check dependencies before removing any part of an API-managed project."""
+    return any(path.is_relative_to(profile.profile_dir.resolve()) for path in _other_project_paths(profile, projects))
+
+
+def _project_write(method):
+    """Serialize the entire read/modify/write across workers, including alias selection."""
+    @wraps(method)
+    def locked(self, project_id, *args, **kwargs):
+        registry = self if isinstance(self, ProjectRegistry) else self.registry
+        directory = registry.get(project_id).profile_dir
+        try:
+            handle = (directory / ".project-write.lock").open("a")
+        except OSError as exc:
+            raise ProjectProfileError(f"无法锁定项目: {directory}: {exc}") from exc
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            # Re-read inside the lock. A previous writer may have just replaced the profile.
+            return method(self, project_id, *args, **kwargs)
+
+    return locked
+
+
 class ProjectRegistry:
     def __init__(self, projects_dir: str | Path, default_project: str | None = None):
         self.projects_dir = Path(projects_dir)
         self.default_project = default_project
-        self._cache: dict[str, ProjectProfile] = {}
+        self._cache: dict[str, tuple[_FileVersion, ProjectProfile]] = {}
 
     def get(self, project_id: str | None = None) -> ProjectProfile:
         effective_id = project_id or self.default_project
         if not effective_id:
             raise ProjectProfileError("未指定 project_id，且未配置 DEFAULT_PROJECT")
 
-        canonical_id = self._resolve_project_id(effective_id)
+        canonical_id = self.canonical_project_id(effective_id)
+        version = _file_version(self.projects_dir / canonical_id / "profile.json")
         cached = self._cache.get(canonical_id)
-        if cached is not None:
-            return cached
+        if cached is not None and version is not None and cached[0] == version:
+            return cached[1]
 
         profile = self._load(canonical_id)
-        self._cache[canonical_id] = profile
+        self._cache[canonical_id] = version, profile
         return profile
 
     def refresh(self, project_id: str) -> ProjectProfile:
-        canonical_id = self._resolve_project_id(project_id)
+        canonical_id = self.canonical_project_id(project_id)
         self._cache.pop(canonical_id, None)
         return self.get(canonical_id)
 
@@ -445,7 +555,11 @@ class ProjectRegistry:
         except ValueError as exc:
             raise ProjectProfileError(str(exc)) from exc
 
-        name = name.strip()
+        try:
+            name = checked_text(name).strip()
+            checked_text(qdrant_collection)
+        except ValueError as exc:
+            raise ProjectProfileError("项目名称或语料库名称无效") from exc
         if not name:
             raise ProjectProfileError("项目名称不能为空")
         self.projects_dir.mkdir(parents=True, exist_ok=True)
@@ -507,7 +621,7 @@ class ProjectRegistry:
                 profile_dir / "profile.json",
                 json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
             )
-            profile = self._load(project_id)
+            profile = self.get(project_id)
         except Exception:
             try:
                 (profile_dir / "profile.json").unlink(missing_ok=True)
@@ -515,23 +629,33 @@ class ProjectRegistry:
             except OSError:
                 pass
             raise
-        self._cache[project_id] = profile
         return project_id, profile
 
     def delete(self, project_id: str) -> ProjectProfile | None:
         """Delete a project directory. Missing projects are an idempotent no-op."""
-        canonical_id = self._resolve_project_id(project_id)
+        canonical_id = self.canonical_project_id(project_id)
         profile_dir = self.projects_dir / _safe_project_path(canonical_id)
         profile_path = profile_dir / "profile.json"
         if not profile_path.exists():
             self._cache.pop(canonical_id, None)
             return None
-        profile = self.get(canonical_id)
-        shutil.rmtree(profile_dir)
+        try:
+            with (profile_dir / ".project-write.lock").open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                if not profile_path.exists():
+                    return None
+                profile = self.get(canonical_id)
+                if project_files_in_use(profile, self.list()):
+                    raise ProjectProfileError("其他项目仍在使用此项目的文件")
+                shutil.rmtree(profile_dir)
+        except FileNotFoundError:
+            if profile_path.exists():
+                raise
+            return None
         self._cache.pop(canonical_id, None)
         return profile
 
-    def _resolve_project_id(self, project_id: str) -> str:
+    def canonical_project_id(self, project_id: str) -> str:
         candidate = _safe_project_path(project_id).as_posix()
         if (self.projects_dir / candidate / "profile.json").exists():
             return candidate
@@ -581,13 +705,7 @@ class ProjectRegistry:
         if not profile_path.exists():
             raise ProjectProfileError(f"project profile not found: {profile_path}")
 
-        try:
-            raw = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectProfileError(
-                f"project profile 读取失败: {profile_path}: {exc}"
-            ) from exc
-
+        raw = _read_profile(profile_path)
         name = str(raw.get("name") or project_id).strip()
         if not name:
             raise ProjectProfileError(f"project profile 缺少 name: {profile_path}")
@@ -681,6 +799,9 @@ class ProjectRegistry:
         )
 
         raw_tag_rules = raw.get("tag_rules", list(DEFAULT_TAG_RULES))
+        if raw_tag_rules == list(_LEGACY_DEFAULT_TAG_RULES):
+            # Upgrade only the exact old defaults in memory. Never rewrite custom rules.
+            raw_tag_rules = list(DEFAULT_TAG_RULES)
         raw_punctuation_conversions = raw.get("punctuation_conversions", [])
         raw_rag_library_ids = raw.get("rag_library_ids")
         # 键存在与否本身就是语义：没有这个键 = 从没设置过（None），空数组 = 用户
@@ -779,42 +900,39 @@ class ProjectRegistry:
         logger.info("project profile loaded: %s", profile.name)
         return profile
 
+    @_project_write
     def update_tag_rules(self, project_id: str, rules: list[str]) -> ProjectProfile:
-        canonical_id = self._resolve_project_id(project_id)
+        canonical_id = self.canonical_project_id(project_id)
         normalized = validate_tag_rules(rules)
         profile_path = self.projects_dir / _safe_project_path(canonical_id) / "profile.json"
-        try:
-            raw = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectProfileError(f"profile 更新失败: {profile_path}: {exc}") from exc
+        raw = _read_profile(profile_path)
         raw["tag_rules"] = list(normalized)
         _atomic_write_text(profile_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
         self._cache.pop(canonical_id, None)
         return self.get(canonical_id)
 
+    @_project_write
     def update_punctuation_conversions(
         self,
         project_id: str,
         conversions: list[str],
     ) -> ProjectProfile:
-        canonical_id = self._resolve_project_id(project_id)
+        canonical_id = self.canonical_project_id(project_id)
         normalized = validate_punctuation_conversions(conversions)
         profile_path = self.projects_dir / _safe_project_path(canonical_id) / "profile.json"
-        try:
-            raw = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectProfileError(f"profile 更新失败: {profile_path}: {exc}") from exc
+        raw = _read_profile(profile_path)
         raw["punctuation_conversions"] = list(normalized)
         _atomic_write_text(profile_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
         self._cache.pop(canonical_id, None)
         return self.get(canonical_id)
 
+    @_project_write
     def update_language_preferences(
         self,
         project_id: str,
         language_preferences: dict[str, dict[str, str]],
     ) -> ProjectProfile:
-        canonical_id = self._resolve_project_id(project_id)
+        canonical_id = self.canonical_project_id(project_id)
         current = self.get(canonical_id)
         try:
             normalized = normalize_language_preferences(
@@ -824,10 +942,7 @@ class ProjectRegistry:
         except ValueError as exc:
             raise ProjectProfileError(str(exc)) from exc
         profile_path = self.projects_dir / _safe_project_path(canonical_id) / "profile.json"
-        try:
-            raw = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectProfileError(f"profile 更新失败: {profile_path}: {exc}") from exc
+        raw = _read_profile(profile_path)
         raw["language_preferences"] = normalized
         _atomic_write_text(
             profile_path,
@@ -836,6 +951,7 @@ class ProjectRegistry:
         self._cache.pop(canonical_id, None)
         return self.get(canonical_id)
 
+    @_project_write
     def update_rag_library_ids(
         self,
         project_id: str,
@@ -848,13 +964,10 @@ class ProjectRegistry:
         两回事。未知 id 的合法性由接口层对着库表校验，这里只管原子落盘。
         """
 
-        canonical_id = self._resolve_project_id(project_id)
+        canonical_id = self.canonical_project_id(project_id)
         normalized = list(dict.fromkeys(str(item).strip() for item in library_ids if str(item).strip()))
         profile_path = self.projects_dir / _safe_project_path(canonical_id) / "profile.json"
-        try:
-            raw = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectProfileError(f"profile 更新失败: {profile_path}: {exc}") from exc
+        raw = _read_profile(profile_path)
         raw["rag_library_ids"] = normalized
         _atomic_write_text(profile_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
         self._cache.pop(canonical_id, None)
@@ -864,12 +977,19 @@ class ProjectRegistry:
 class ProjectResourceManager:
     def __init__(self, registry: ProjectRegistry):
         self.registry = registry
-        self._terminology: dict[tuple[str, str], TerminologyService] = {}
-        self._style_guides: dict[tuple[Path, str], StyleGuideService] = {}
-        self._project_contexts: dict[Path, Any] = {}
+        self._terminology: dict[tuple[str, str], tuple[_ResourceVersion, TerminologyService]] = {}
+        self._style_guides: dict[tuple[Path, str], tuple[_ResourceVersion, StyleGuideService]] = {}
+        self._project_contexts: dict[Path, tuple[_ResourceVersion, Any]] = {}
 
     def profile(self, project_id: str | None = None) -> ProjectProfile:
         return self.registry.get(project_id)
+
+    def _shared_files(self, profile: ProjectProfile, *, exclude: str | None = None) -> set[Path]:
+        # Only inspect other projects during edits. The translation hot path
+        # depends on the active profile alone.
+        paths = set(_registered_paths(profile, exclude=exclude))
+        paths.update(_other_project_paths(profile, self.registry.list()))
+        return paths
 
     def terminology(
         self,
@@ -885,9 +1005,11 @@ class ProjectResourceManager:
         if active_target not in profile.target_langs:
             raise ProjectProfileError("target_lang 未包含在项目 target_langs 中")
         cache_key = (profile.profile_dir.as_posix(), active_target)
+        paths = _terminology_paths(profile)
+        version = _resource_version(profile, paths)
         cached = self._terminology.get(cache_key)
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] == version:
+            return cached[1]
 
         svc = TerminologyService()
         # 同一 source 可能来自多张术语表：这里**全部**下发，让模型看到候选，
@@ -900,20 +1022,24 @@ class ProjectResourceManager:
                 **({"notes": item["notes"]} if item.get("notes") else {}),
                 **({"table": item["table"]} if item.get("table") else {}),
             }
-            for item in self.multilingual_terminology(project_id)
+            for item in self._read_terminology(profile, paths)
             if item.get("translations", {}).get(active_target)
         ]
         svc.load(entries)
-        self._terminology[cache_key] = svc
+        self._terminology[cache_key] = version, svc
         return svc
 
     def multilingual_terminology(self, project_id: str | None = None) -> list[dict[str, Any]]:
         """合并项目下**所有**术语表；不同表之间的重复 source 全部保留。"""
 
         profile = self.profile(project_id)
+        return self._read_terminology(profile, _terminology_paths(profile))
+
+    @staticmethod
+    def _read_terminology(profile: ProjectProfile, paths: Sequence[Path]) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
         aliases = {path: name for name, path in profile.terminology_tables}
-        for path in _terminology_paths(profile):
+        for path in paths:
             rows = _load_multilingual_entries(path, profile)
             if path in aliases:
                 for row in rows:
@@ -921,12 +1047,13 @@ class ProjectResourceManager:
             entries.extend(rows)
         return entries
 
+    @_project_write
     def set_linked_terminology(self, project_id: str, items: list[dict]) -> dict:
         profile = self.profile(project_id)
         entries = []
         for item in items:
-            source_lang = normalize_language_code(item.get("source_lang", ""))
-            target_lang = normalize_language_code(item.get("target_lang", ""))
+            source_lang = normalize_language_code(checked_text(item.get("source_lang", "")))
+            target_lang = normalize_language_code(checked_text(item.get("target_lang", "")))
             if source_lang != profile.source_lang or target_lang not in profile.target_langs:
                 continue
             source, target = item.get("source"), item.get("target")
@@ -935,9 +1062,12 @@ class ProjectResourceManager:
             entries.append({"source": source, "translations": {target_lang: target},
                             "category": item.get("category", ""), "notes": item.get("notes", ""),
                             "table": item.get("table", "术语库")})
+        entries = _normalize_multilingual_entries(entries, profile.target_langs)
         path = profile.profile_dir / "linked_terminology.json"
         content = json.dumps({"schema_version": 2, "items": entries}, ensure_ascii=False, sort_keys=True) + "\n"
         if not path.exists() or path.read_text(encoding="utf-8") != content:
+            if path.resolve() in self._shared_files(profile):
+                raise ProjectProfileError("关联术语文件被其他项目或资料引用，无法覆盖")
             _atomic_write_text(path, content)
             self._evict_terminology(profile)
         return {"total": len(entries)}
@@ -945,20 +1075,9 @@ class ProjectResourceManager:
     def terminology_tables(self, project_id: str | None = None) -> list[dict[str, Any]]:
         """列出项目已登记的术语表（别名 + 条目数），供界面并列展示。"""
 
-        profile = self.profile(project_id)
-        tables = list(profile.terminology_tables)
-        legacy = profile.terminology_path
-        if legacy and legacy.exists() and legacy not in {path for _, path in tables}:
-            tables.append(("原项目术语表（历史上传）", legacy))
-        return [
-            {
-                "alias": alias,
-                "path": path.name,
-                "total": len(_load_multilingual_entries(path, profile)),
-            }
-            for alias, path in tables
-        ]
+        return _table_summaries(self.profile(project_id))
 
+    @_project_write
     def add_terminology_table(
         self,
         project_id: str | None,
@@ -968,13 +1087,16 @@ class ProjectResourceManager:
         """新增独立术语表，重名时追加编号。"""
 
         profile = self.profile(project_id)
-        normalized_alias = " ".join(str(alias or "").split())
+        normalized_alias = _table_alias(alias)
         if not normalized_alias:
             raise ProjectProfileError("术语表名称不能为空")
+        if any(part in {"", ".", ".."} for part in normalized_alias.split("/")) or not normalized_alias.isprintable():
+            raise ProjectProfileError("术语表名称包含无法访问的路径段或控制字符")
         if len(normalized_alias) > 100:
             raise ProjectProfileError("术语表名称最长 100 个字符")
         # Every upload is independent, including identical names and slug collisions.
         existing = {item["alias"].casefold() for item in self.terminology_tables(project_id)}
+        existing.add(_LEGACY_TABLE.casefold())
         normalized_alias = _unique_table_alias(normalized_alias, existing)
         normalized = _normalize_multilingual_entries(entries, profile.target_langs, table=normalized_alias)
         path = profile.profile_dir / f"terminology.{uuid.uuid4().hex}.json"
@@ -982,7 +1104,12 @@ class ProjectResourceManager:
 
         tables = list(profile.terminology_tables)
         tables.append((normalized_alias, path))
-        _set_profile_terminology_tables(profile.profile_dir, tables)
+        try:
+            _set_profile_terminology_tables(profile.profile_dir, tables)
+        except (ProjectProfileError, OSError):
+            # Only this invocation's unpublished UUID file belongs to us.
+            path.unlink(missing_ok=True)
+            raise
         self._reload_profile(profile)
         self._evict_terminology(profile)
         return {
@@ -991,29 +1118,45 @@ class ProjectResourceManager:
             "tables": self.terminology_tables(project_id),
         }
 
+    @_project_write
     def remove_terminology_table(self, project_id: str | None, alias: str) -> list[dict[str, Any]]:
         """删除一张术语表及其文件；删错上传的表就靠这个撤回。"""
 
         profile = self.profile(project_id)
+        alias = _table_alias(alias)
         target = next(
             ((name, item) for name, item in profile.terminology_tables if name == alias),
             None,
         )
-        if target is None and alias == "原项目术语表（历史上传）" and profile.terminology_path and profile.terminology_path.exists():
+        if target is None and alias == _LEGACY_TABLE and profile.terminology_path:
             target = (alias, profile.terminology_path)
         if target is None:
-            raise ProjectProfileError(f"术语表不存在：{alias}")
+            raise TerminologyTableNotFound(f"术语表不存在：{alias}")
+        path = target[1]
         remaining = [(name, item) for name, item in profile.terminology_tables if name != alias]
-        try:
-            target[1].unlink(missing_ok=True)
-        except OSError as exc:
-            raise ProjectProfileError(f"术语表删除失败: {exc}") from exc
-        _set_profile_terminology_tables(profile.profile_dir, remaining)
-        if target[1] == profile.terminology_path:
-            _set_profile_asset(profile.profile_dir, "terminology", None)
+        profile_path = profile.profile_dir / "profile.json"
+        before = profile_path.read_text(encoding="utf-8")
+        remaining_profile = replace(
+            profile, terminology_tables=tuple(remaining),
+            terminology_path=None if path == profile.terminology_path else profile.terminology_path,
+        )
+        # Validate survivors before changing either the registration or its files.
+        summaries = _table_summaries(remaining_profile)
+        referenced = self._shared_files(remaining_profile, exclude="terminology")
+        # 先原子切换登记。项目外部的文件、共享引用只解除绑定。
+        _set_profile_terminology_tables(
+            profile.profile_dir, remaining, clear_legacy=path == profile.terminology_path,
+        )
+        if (_owns_file(profile, path) and path.resolve() not in referenced
+                and path.name not in {"profile.json", "linked_terminology.json"}):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                _atomic_write_text(profile_path, before)
+                raise ProjectProfileError("术语表文件删除失败，已保留登记") from exc
         self._reload_profile(profile)
         self._evict_terminology(profile)
-        return self.terminology_tables(project_id)
+        return summaries
 
     def _reload_profile(self, profile: ProjectProfile) -> None:
         """登记项改完后让注册表缓存失效，下一次读取拿到新结构。"""
@@ -1024,21 +1167,40 @@ class ProjectResourceManager:
             return
         self.registry._cache.pop(rel, None)
 
+    @_project_write
     def replace_multilingual_terminology(
         self,
         project_id: str | None,
         entries: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        profile = self.profile(project_id)
+        return self._store_multilingual_terminology(self.profile(project_id), entries)
+
+    def _store_multilingual_terminology(
+        self, profile: ProjectProfile, entries: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Caller holds the project write lock for the entire replacement."""
         normalized = _normalize_multilingual_entries(entries, profile.target_langs)
-        path = profile.profile_dir / "terminology.multilingual.json"
+        current = profile.terminology_path
+        shared = self._shared_files(profile, exclude="terminology")
+        if (current and _owns_file(profile, current) and current.resolve() not in shared
+                and re.fullmatch(r"terminology\.multilingual(?:\.[0-9a-f]{32})?\.json", current.name)):
+            path = current
+        else:
+            path = profile.profile_dir / "terminology.multilingual.json"
+            if path.exists() or path.resolve() in shared or path.is_symlink():
+                path = profile.profile_dir / f"terminology.multilingual.{uuid.uuid4().hex}.json"
         _persist_multilingual_project_terminology(path, normalized)
-        if profile.terminology_path is None or path != profile.terminology_path:
-            _set_profile_asset(profile.profile_dir, "terminology", path)
-            self.registry._cache.pop(profile.profile_dir.relative_to(self.registry.projects_dir).as_posix(), None)
+        if path != current:
+            try:
+                _set_profile_asset(profile.profile_dir, "terminology", path)
+            except (OSError, ProjectProfileError):
+                path.unlink(missing_ok=True)
+                raise
+            self._reload_profile(profile)
         self._evict_terminology(profile)
         return normalized
 
+    @_project_write
     def replace_terminology(
         self,
         project_id: str | None,
@@ -1069,8 +1231,8 @@ class ProjectResourceManager:
         # 只在原文、分类和备注一一对应时合回同一行，避免跨语种借用候选。
         incoming = []
         for row in entries:
-            source = str(row.get("source") or "").strip()
-            target = str(row.get("target") or "").strip()
+            source = _term_text(row.get("source"), "source")
+            target = _term_text(row.get("target"), "target")
             if source and target:
                 incoming.append({**row, "source": source, "translations": {active_target: target}})
 
@@ -1086,7 +1248,7 @@ class ProjectResourceManager:
                 by_key[key]["translations"].update(row["translations"])
             else:
                 merged.append(row)
-        self.replace_multilingual_terminology(project_id, merged)
+        self._store_multilingual_terminology(profile, merged)
         return self.terminology(project_id, target_lang=active_target)
 
     @staticmethod
@@ -1119,15 +1281,17 @@ class ProjectResourceManager:
         profile = self.profile(project_id)
         target = self.style_target(profile, target_lang)
         key = (profile.profile_dir, target)
+        path = profile.profile_dir / f"style_guide.{target}.json"
+        paths = [path, profile.style_guide_path] if profile.style_guide_path else [path]
+        version = _resource_version(profile, paths)
         cached = self._style_guides.get(key)
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] == version:
+            return cached[1]
 
         svc = StyleGuideService()
-        path = profile.profile_dir / f"style_guide.{target}.json"
         try:
             if path.is_file():
-                document = json.loads(path.read_text(encoding="utf-8"))
+                document = read_strict_json(path.read_bytes())
                 svc.load(document["rules"], filename=document["filename"])
             elif profile.style_guide_path is not None:
                 path = profile.style_guide_path
@@ -1138,32 +1302,47 @@ class ProjectResourceManager:
                     svc.legacy_shared = legacy_target is None
         except (OSError, ValueError, KeyError, TypeError, StyleGuideError) as exc:
             raise ProjectProfileError(f"风格指南加载失败: {path}: {exc}") from exc
-        self._style_guides[key] = svc
+        self._style_guides[key] = version, svc
         return svc
 
+    @_project_write
     def replace_style_guide(
         self, project_id: str | None, content: str, filename: str | None = None,
-        *, target_lang: str | None = None,
+        *, target_lang: str | None = None, expected_version: str | None = None,
     ) -> StyleGuideService:
         profile = self.profile(project_id)
         target = self.style_target(profile, target_lang)
+        if expected_version is not None:
+            current = self.style_guide(project_id, target_lang=target)
+            if current.version != expected_version:
+                raise StyleGuideVersionConflict("文档已被其他人修改，请保留当前修改并重新打开最新版本")
+            filename = str(current.info()["filename"] or "style_guide.md")
         svc = StyleGuideService()
         svc.load(content, filename=filename)
         localized = profile.profile_dir / f"style_guide.{target}.json"
-        if len(profile.target_langs) > 1 or localized.is_file():
+        shared = self._shared_files(profile, exclude="style_guide")
+        path = profile.style_guide_path or profile.profile_dir / "style_guide.md"
+        if path.suffix.lower() == ".docx":
+            path = profile.profile_dir / "style_guide.md"
+        if (len(profile.target_langs) > 1 or localized.is_file()
+                or not _owns_file(profile, path) or path.resolve() in shared
+                or (path != profile.style_guide_path and path.exists())):
+            if localized.resolve() in shared:
+                raise ProjectProfileError("此语种的风格指南被其他项目或资料引用，无法覆盖")
             # Keep source name and parsed rules together. Never overwrite the
             # legacy asset, which other targets may still be using.
             document = {"filename": filename or f"style_guide.{target}.md", "rules": svc.get_rules()}
             _atomic_write_text(localized, json.dumps(document, ensure_ascii=False))
         else:
-            path = profile.style_guide_path or profile.profile_dir / "style_guide.md"
-            if path.suffix.lower() == ".docx":
-                path = profile.profile_dir / "style_guide.md"
             _atomic_write_text(path, svc.get_rules())
             if profile.style_guide_path != path:
-                _set_profile_asset(profile.profile_dir, "style_guide", path)
-                self.registry.refresh(project_id or profile.name)
-        self._style_guides[(profile.profile_dir, target)] = svc
+                try:
+                    _set_profile_asset(profile.profile_dir, "style_guide", path)
+                except (OSError, ProjectProfileError):
+                    path.unlink(missing_ok=True)
+                    raise
+                self._reload_profile(profile)
+        self._style_guides.pop((profile.profile_dir, target), None)
         return svc
 
     def prompt_notes(self, project_id: str | None = None) -> str:
@@ -1176,11 +1355,17 @@ class ProjectResourceManager:
         from app.services.project_context_service import ProjectContextService
 
         profile = self.profile(project_id)
+        paths = [
+            asset.path for asset in profile.assets.values()
+            if asset.path is not None and asset.availability == "included"
+            and asset.kind in {"entity_registry", "context_rules", "scene_registry"}
+        ]
+        version = _resource_version(profile, paths)
         cached = self._project_contexts.get(profile.profile_dir)
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] == version:
+            return cached[1]
         service = ProjectContextService(profile)
-        self._project_contexts[profile.profile_dir] = service
+        self._project_contexts[profile.profile_dir] = version, service
         return service
 
 
@@ -1196,32 +1381,46 @@ class ProjectResourceManager:
             self._terminology.pop(cache_key, None)
 
 
-def _load_project_terminology(path: Path) -> list[dict[str, Any]]:
+def _owns_file(profile: ProjectProfile, path: Path) -> bool:
+    return not path.is_symlink() and path.resolve().parent == profile.profile_dir.resolve()
+
+
+def _term_text(value: Any, field: str) -> str:
+    if value is None:
+        return ""
+    try:
+        return checked_text(value).strip()
+    except ValueError as exc:
+        raise ProjectProfileError(f"术语字段 {field} 必须是有效文本") from exc
+
+
+def _load_project_terminology(path: Path, profile: ProjectProfile) -> list[dict[str, Any]]:
     suffix = path.suffix.lower()
     if suffix == ".json":
         try:
-            obj = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            obj = read_strict_json(path.read_bytes())
+        except (OSError, ValueError) as exc:
             raise ProjectProfileError(f"术语 JSON 读取失败: {path}: {exc}") from exc
-        if isinstance(obj, list):
-            return [x for x in obj if isinstance(x, dict)]
         if isinstance(obj, dict) and "source" in obj and ("target" in obj or "translations" in obj):
             return [obj]
-        if isinstance(obj, dict) and isinstance(obj.get("items"), list):
-            return [x for x in obj["items"] if isinstance(x, dict)]
+        rows = obj.get("items") if isinstance(obj, dict) else obj
+        if isinstance(rows, list):
+            if not all(isinstance(row, dict) for row in rows):
+                raise ProjectProfileError("术语 JSON 的每一行都必须是对象")
+            return rows
         raise ProjectProfileError(f"术语 JSON 必须是数组或包含 items 数组: {path}")
 
     try:
-        return parse_terminology_file(path)
+        return parse_terminology_file(path, source_lang=profile.source_lang, target_lang=profile.target_lang)
     except TerminologyError as exc:
         raise ProjectProfileError(f"术语表加载失败: {path}: {exc}") from exc
 
 
 def _load_multilingual_entries(path: Path, profile: ProjectProfile) -> list[dict[str, Any]]:
     """统计、检索和更新共用读取规则。旧双语行仅属于项目主目标语言。"""
-    if not path.exists():
-        return []
-    entries = _load_project_terminology(path)
+    if not path.is_file():
+        raise ProjectProfileError("已登记的术语表文件缺失，请恢复文件或解除登记")
+    entries = _load_project_terminology(path, profile)
     for entry in entries:
         if "translations" not in entry and "target" in entry:
             entry["translations"] = {profile.target_lang: entry["target"]}
@@ -1242,27 +1441,38 @@ def _normalize_multilingual_entries(
     allowed = set(target_langs)
     normalized: list[dict[str, Any]] = []
     for entry in entries:
-        source = str(entry.get("source") or "").strip()
+        if not isinstance(entry, dict):
+            raise ProjectProfileError("术语条目必须是对象")
+        source = _term_text(entry.get("source"), "source")
         if not source:
-            continue
+            raise ProjectProfileError("术语原文不能为空")
         raw_translations = entry.get("translations")
         if not isinstance(raw_translations, dict):
-            raise ProjectProfileError(f"术语 {source} 的 translations 必须是对象")
-        translations = {
-            str(code).lower(): str(value).strip()
-            for code, value in raw_translations.items()
-            if str(code).lower() in allowed and str(value or "").strip()
-        }
+            raise ProjectProfileError("术语的 translations 必须是对象")
+        translations: dict[str, str] = {}
+        for code, value in raw_translations.items():
+            lang = _term_text(code, "language").lower()
+            if lang not in allowed:
+                continue
+            text = _term_text(value, f"translations.{lang}")
+            if text:
+                if lang in translations and translations[lang] != text:
+                    raise ProjectProfileError(f"术语存在重复且不一致的语言列：{lang}")
+                translations[lang] = text
         item: dict[str, Any] = {"source": source, "translations": translations}
         for key in ("category", "notes"):
-            if value := str(entry.get(key) or "").strip():
+            if value := _term_text(entry.get(key), key):
                 item[key] = value
         # 记下条目来自哪张表，便于界面按来源并列展示、由译员判断语境。
-        resolved_table = str(entry.get("table") or table or "").strip()
+        resolved_table = _term_text(entry.get("table"), "table") or _term_text(table, "table")
         if resolved_table:
             item["table"] = resolved_table
         normalized.append(item)
     return normalized
+
+
+def _table_alias(value: Any) -> str:
+    return unicodedata.normalize("NFC", " ".join(_term_text(value, "alias").split()))
 
 
 def _unique_table_alias(base: str, existing: set[str]) -> str:
@@ -1278,21 +1488,24 @@ def _parse_terminology_tables(
     profile_dir: Path,
     raw: Any,
 ) -> tuple[tuple[str, Path], ...]:
-    """读取 profile.json 里的多术语表登记项，忽略残缺条目。"""
-
-    if not isinstance(raw, list):
+    """Reject incomplete registrations before an edit could drop them permanently."""
+    if raw is None:
         return ()
+    if not isinstance(raw, list):
+        raise ProjectProfileError("terminology_tables 必须为数组")
     tables: list[tuple[str, Path]] = []
     paths: set[Path] = set()
-    seen: set[str] = set()
+    seen: set[str] = {_LEGACY_TABLE.casefold()}
     for item in raw:
         if not isinstance(item, dict):
-            continue
-        alias = " ".join(str(item.get("alias") or "").split())
+            raise ProjectProfileError("terminology_tables 条目必须为对象")
+        alias = _table_alias(item.get("alias"))
         path = _resolve_asset(profile_dir, item.get("path"))
-        if not alias or path is None or path in paths:
-            continue
-        paths.add(path)
+        if not alias or path is None or not item["path"].strip():
+            raise ProjectProfileError("术语表登记缺少名称或路径")
+        if path.resolve() in paths:
+            raise ProjectProfileError("术语表登记路径重复")
+        paths.add(path.resolve())
         alias = _unique_table_alias(alias, seen)
         seen.add(alias.casefold())
         tables.append((alias, path))
@@ -1302,14 +1515,15 @@ def _parse_terminology_tables(
 def _set_profile_terminology_tables(
     profile_dir: Path,
     tables: Sequence[tuple[str, Path]],
+    *,
+    clear_legacy: bool = False,
 ) -> None:
     """把多术语表登记写回 profile.json（相对路径，便于整体搬迁）。"""
 
     profile_path = profile_dir / "profile.json"
-    try:
-        raw = json.loads(profile_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProjectProfileError(f"profile 更新失败: {profile_path}: {exc}") from exc
+    raw = _read_profile(profile_path)
+    if clear_legacy:
+        raw["terminology"] = None
     raw["terminology_tables"] = [
         {
             "alias": alias,
@@ -1320,23 +1534,28 @@ def _set_profile_terminology_tables(
     _atomic_write_text(profile_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
 
 
-def _slug(value: str) -> str:
-    """把别名转成安全的文件名片段；空结果回落到固定串。"""
+def _registered_tables(profile: ProjectProfile) -> list[tuple[str, Path]]:
+    """A registered path must remain visible even if its file disappears."""
+    tables = list(profile.terminology_tables)
+    legacy = profile.terminology_path
+    if legacy and legacy not in {path for _, path in tables}:
+        tables.append((_LEGACY_TABLE, legacy))
+    return tables
 
-    slug = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]+", "_", value).strip("_")
-    return slug or "table"
+
+def _table_summaries(profile: ProjectProfile) -> list[dict[str, Any]]:
+    return [
+        {"alias": alias, "path": path.name, "total": len(_load_multilingual_entries(path, profile))}
+        for alias, path in _registered_tables(profile)
+    ]
 
 
 def _terminology_paths(profile: ProjectProfile) -> list[Path]:
-    """登记的多张表 + 旧版单表（legacy terminology.json 仍要读得到）。"""
-
-    paths: list[Path] = [path for _, path in profile.terminology_tables]
-    if profile.terminology_path is not None and profile.terminology_path not in paths:
-        paths.append(profile.terminology_path)
+    paths = [path for _, path in _registered_tables(profile)]
     linked = profile.profile_dir / "linked_terminology.json"
     if linked.exists() and linked not in paths:
         paths.append(linked)
-    return [path for path in paths if path.exists()]
+    return paths
 
 
 def _persist_multilingual_project_terminology(
@@ -1354,49 +1573,9 @@ def _persist_multilingual_project_terminology(
     )
 
 
-def _persist_project_terminology(path: Path, entries: list[dict[str, Any]]) -> None:
-    suffix = path.suffix.lower()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if suffix == ".json":
-        _atomic_write_text(
-            path, json.dumps(entries, ensure_ascii=False, indent=2) + "\n"
-        )
-        return
-
-    if suffix in {".csv", ".xlsx"}:
-        try:
-            import pandas as pd
-
-            df = pd.DataFrame(entries)
-            if suffix == ".csv":
-                tmp = path.with_suffix(path.suffix + ".tmp")
-                df.to_csv(tmp, index=False)
-            else:
-                tmp = path.with_name(path.name + ".tmp.xlsx")
-                df.to_excel(tmp, index=False)
-            tmp.replace(path)
-            return
-        except Exception as exc:
-            raise ProjectProfileError(f"术语表写入失败: {path}: {exc}") from exc
-
-    raise ProjectProfileError(f"不支持写入术语表格式: {suffix or '<无扩展名>'}")
-
-
-def _terminology_write_path(profile: ProjectProfile) -> Path:
-    path = profile.terminology_path
-    if path is None:
-        return profile.profile_dir / "terminology.json"
-    if path.suffix.lower() in {".json", ".csv", ".xlsx"}:
-        return path
-    return profile.profile_dir / "terminology.json"
-
-
 def _set_profile_asset(profile_dir: Path, key: str, path: Path | None) -> None:
     profile_path = profile_dir / "profile.json"
-    try:
-        raw = json.loads(profile_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProjectProfileError(f"profile 更新失败: {profile_path}: {exc}") from exc
+    raw = _read_profile(profile_path)
     raw[key] = Path(os.path.relpath(path.resolve(), start=profile_dir.resolve())).as_posix() if path else None
     _atomic_write_text(profile_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
 

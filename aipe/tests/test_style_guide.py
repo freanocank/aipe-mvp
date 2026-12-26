@@ -66,7 +66,7 @@ def test_parse_style_guide_bytes_strips_bom():
 
 
 def test_parse_style_guide_bytes_normalizes_crlf():
-    raw = "line1\r\nline2\rline3\n".encode("utf-8")
+    raw = b"line1\r\nline2\rline3\n"
     out = parse_style_guide_bytes(raw, "guide.txt")
     assert out == "line1\nline2\nline3"
 
@@ -194,7 +194,7 @@ def test_get_style_guide_when_unloaded():
 
 def test_upload_and_get_style_guide():
     client = TestClient(app)
-    content = "# 风格指南\n- 保持武侠调性\n- 禁止使用现代俚语\n".encode("utf-8")
+    content = "# 风格指南\n- 保持武侠调性\n- 禁止使用现代俚语\n".encode()
     files = {"file": ("guide.md", content, "text/markdown")}
 
     resp = client.post("/api/v1/style-guide/upload", files=files)
@@ -291,3 +291,17 @@ def test_multilingual_guides_survive_reload_and_isolate_edits(tmp_path, monkeypa
         invalid = {**de, "target_lang": target}
         assert client.get(url, params=invalid).status_code == 400
         assert client.post(url + "/upload", params=invalid, files={"file": ("x.md", b"wrong")}).status_code == 400
+
+
+def test_content_type_round_trips_through_plain_text_and_retains_specificity():
+    from app.services.style_guide_service import (
+        ContentType,
+        ContentTypeMode,
+        resolve_content_type,
+    )
+
+    for content_type in ContentType:
+        assert str(content_type) == content_type.value
+        assert resolve_content_type(str(content_type)) is content_type
+    for mode in ContentTypeMode:
+        assert f"{mode}" == mode.value

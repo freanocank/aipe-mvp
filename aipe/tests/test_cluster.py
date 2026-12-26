@@ -158,3 +158,114 @@ def test_common_template_repr_event_pattern():
 
 def test_common_template_repr_no_affix_returns_empty():
     assert common_template_repr(["甲乙丙", "戊己庚"]) == ""
+
+
+def _brute_force_clusters(texts, threshold, coverage, max_size):
+    """Independent definition: graph components of all qualifying pairs."""
+    stripped = [text.strip() for text in texts]
+    remaining = set(range(len(texts)))
+    groups, singles = [], []
+    while remaining:
+        first = min(remaining)
+        remaining.remove(first)
+        component = [first]
+        for i in component:
+            a = stripped[i]
+            if not a:
+                continue
+            for j in sorted(remaining):
+                b = stripped[j]
+                if b and affix_coverage_ratio([a, b]) >= threshold:
+                    component.append(j)
+                    remaining.remove(j)
+        component.sort()
+        values = [stripped[i] for i in component]
+        if len(component) == 1 or affix_coverage_ratio(values) < coverage:
+            singles.extend(component)
+        else:
+            groups.extend(component[i:i + max_size] for i in range(0, len(component), max_size))
+    return groups, sorted(singles)
+
+
+def test_cluster_agrees_with_all_pairs_across_lengths_thresholds_and_duplicates():
+    import random
+
+    rng = random.Random(1974)
+    fixed = ["", " ", "a", "ab", "abb", " a ", "首x尾", "首abcd尾", "a" * 14 + "X" * 86,
+             "a" * 14 + "Y" * 86, "🙂火", "火🙂", "火" * 520, "火" * 510 + "冰"]
+    for ratio in (0, 0.01, 0.14, 0.3, 0.4, 0.5, 0.67, 0.95, 1, 1.1):
+        texts = fixed + [
+            rng.choice(["a", "领取", "甲"])*rng.randrange(4)
+            + "".join(rng.choices("a乙x🙂", k=rng.randrange(1, 12)))
+            + rng.choice(["ab", "领取", "甲", "🙂"]) * rng.randrange(4)
+            for _ in range(92)
+        ]
+        rng.shuffle(texts)
+        for coverage in (0, 0.5):
+            expected = _brute_force_clusters(texts, ratio, coverage, 7)
+            actual = cluster_by_structure(texts, pair_threshold=ratio, min_coverage=coverage, max_group_size=7)
+            assert (actual.groups, actual.singletons) == expected
+
+
+def test_large_clusters_do_not_compare_every_pair(monkeypatch):
+    from app.utils import cluster
+
+    original = cluster._pairwise_affix_similarity
+    comparisons = 0
+
+    def counted(*args):
+        nonlocal comparisons
+        comparisons += 1
+        return original(*args)
+
+    monkeypatch.setattr(cluster, "_pairwise_affix_similarity", counted)
+    texts = [f"任务奖励【{i:04d}】领取" for i in range(600)]
+    texts.extend(chr(0x4e00 + i) * 12 for i in range(300))
+    result = cluster_by_structure(texts, max_group_size=10)
+    assert len(result.groups) == 60
+    assert result.singletons == list(range(600, 900))
+    assert comparisons < len(texts) * 20
+
+
+def test_cluster_rejects_nonpositive_chunk_limit_instead_of_losing_rows():
+    import pytest
+
+    for value in (0, -1):
+        with pytest.raises(ValueError, match="max_group_size"):
+            cluster_by_structure(["领取甲", "领取乙"], max_group_size=value)
+
+
+def test_long_and_mixed_length_rows_use_both_halves_of_the_affix_index():
+    import random
+
+    rng = random.Random(404)
+    samples = []
+    for length in (37, 51, 57, 100, 137):
+        for left in (0, 1, length // 4, length // 2):
+            right = (length + 1) // 2 - left
+            key = "".join(rng.choices("风花雪月", k=length))
+            samples.extend(
+                key[:left] + rng.choice("ABC") * width + key[-right:]
+                for width in (length // 2 - 1, length // 2, length // 2 + 1)
+            )
+    samples += [("全服奖励" * 25) + str(i) + "尾巴" for i in range(40)]
+    for threshold in (0.14, 0.4, 0.5, 0.51, 0.9):
+        actual = cluster_by_structure(samples, pair_threshold=threshold, min_coverage=0, max_group_size=9)
+        assert (actual.groups, actual.singletons) == _brute_force_clusters(samples, threshold, 0, 9)
+
+
+def test_unique_long_rows_do_not_require_a_quadratic_scan(monkeypatch):
+    from app.utils import cluster
+
+    original = cluster._pairwise_affix_similarity
+    comparisons = 0
+
+    def counted(*args):
+        nonlocal comparisons
+        comparisons += 1
+        return original(*args)
+
+    monkeypatch.setattr(cluster, "_pairwise_affix_similarity", counted)
+    rows = [chr(0x4e00 + i) * (200 + i) for i in range(400)]
+    assert cluster_by_structure(rows).singletons == list(range(len(rows)))
+    assert comparisons < len(rows) * 10

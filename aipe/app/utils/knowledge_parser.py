@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.config import MIN_KB_CHUNK_SIZE
+
 ALLOWED_KNOWLEDGE_SUFFIXES = frozenset({".md", ".markdown", ".pdf", ".csv"})
 
 
@@ -38,8 +40,8 @@ def parse_and_chunk_knowledge(
     max_extracted_chars: int = 2_000_000,
     max_chunks: int = 5000,
 ) -> list[KnowledgeChunk]:
-    if chunk_size < 200:
-        raise ValueError("chunk_size 不可小于 200")
+    if chunk_size < MIN_KB_CHUNK_SIZE:
+        raise ValueError(f"chunk_size 不可小于 {MIN_KB_CHUNK_SIZE}")
     if chunk_overlap < 0 or chunk_overlap >= chunk_size:
         raise ValueError("chunk_overlap 必须大于等于 0 且小于 chunk_size")
     suffix = Path(filename).suffix.lower()

@@ -1,25 +1,45 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
-import re
 import uuid
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from threading import Lock
 from typing import Literal
 
 from app.config import get_settings
+from app.utils.text_utils import checked_text, read_strict_json
 
 logger = logging.getLogger(__name__)
 
 RAGLibraryScope = Literal["global", "special"]
-_NAME_RE = re.compile(r"\S")
+MAX_LIBRARY_NAME = 100
 
 
 class RAGLibraryError(RuntimeError):
     pass
+
+
+class RAGLibraryConflict(RAGLibraryError):
+    """An update would make two libraries indistinguishable."""
+
+
+class RAGLibraryNotFound(RAGLibraryError):
+    """No registered library has this id."""
+
+
+def normalize_library_name(name: str) -> str:
+    try:
+        normalized = " ".join(checked_text(name).split())
+    except ValueError as exc:
+        raise RAGLibraryError("库名称必须为有效文本") from exc
+    if not normalized or len(normalized) > MAX_LIBRARY_NAME:
+        raise RAGLibraryError(f"库名称必须为 1 至 {MAX_LIBRARY_NAME} 个字符")
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -33,9 +53,27 @@ class RAGLibrary:
     alias: str | None = None
     owner_project_id: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.scope not in ("global", "special") or not isinstance(self.disabled, bool):
+            raise RAGLibraryError("语料库作用域或状态无效")
+        try:
+            for value in (self.id, self.name, self.collection):
+                if not checked_text(value).strip():
+                    raise ValueError("empty field")
+            for value in (self.alias, self.owner_project_id):
+                if value is not None:
+                    checked_text(value)
+        except ValueError as exc:
+            raise RAGLibraryError("语料库字段必须为有效文本") from exc
+
     @property
     def display_name(self) -> str:
         return (self.alias or "").strip() or self.name
+
+
+def default_global_library(items: Sequence[RAGLibrary]) -> RAGLibrary | None:
+    """Use registration order, independent of the display sort order."""
+    return next((item for item in items if item.scope == "global" and not item.disabled), None)
 
 
 class RAGLibraryRegistry:
@@ -44,6 +82,13 @@ class RAGLibraryRegistry:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._lock = Lock()
+
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self.path.with_suffix(".lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
 
     def list(self) -> list[RAGLibrary]:
         with self._lock:
@@ -69,15 +114,13 @@ class RAGLibraryRegistry:
             return match
         if scope == "special":
             raise RAGLibraryError("请选择专项库")
-        match = next((item for item in items if item.scope == "global"), None)
+        match = default_global_library(items)
         if match is None:
             raise RAGLibraryError("global RAG 作用域未配置")
         return match
 
     def prepare(self, scope: RAGLibraryScope, name: str, owner_project_id: str | None = None) -> tuple[RAGLibrary, bool]:
-        normalized_name = " ".join(name.strip().split())
-        if not normalized_name or len(normalized_name) > 100 or not _NAME_RE.search(normalized_name):
-            raise RAGLibraryError("库名称必须为 1 至 100 个字符")
+        normalized_name = normalize_library_name(name)
         with self._lock:
             items = self._read()
             # 两个作用域同一套规则：同名（同作用域、忽略大小写）就复用——这是
@@ -102,20 +145,21 @@ class RAGLibraryRegistry:
                 owner_project_id=owner_project_id,
             ), False
 
-    def save(self, library: RAGLibrary) -> None:
-        with self._lock:
-            items = self._read()
-            # 按 id upsert。过去 global 分支是「先清掉所有 global 再放进去」——
-            # 在 global 允许多个具名库之后，那等于把别的库删了。
-            # 同名去重交给 prepare（按 作用域+名字 找），save 只管落盘。
-            #
-            # 更新时**原地替换**而不是挪到末尾：``resolve("global")`` 不带 id 时
-            # 取第一个，顺序若随保存历史漂移，兜底结果就不可预期了。
-            if any(item.id == library.id for item in items):
-                items = [library if item.id == library.id else item for item in items]
-            else:
-                items = [*items, library]
-            self._write(items)
+    def save(self, library: RAGLibrary) -> RAGLibrary:
+        """登记新库。追加语料不能用导入前的旧快照覆盖并发改名、停用或删除。"""
+        with self._writing():
+            items, deleted = self.snapshot()
+            if library.collection in deleted:
+                raise RAGLibraryError("语料库已被删除，请重新上传")
+            for item in items:
+                if item.id == library.id:
+                    if item.collection != library.collection:
+                        raise RAGLibraryError("同一语料库不能绑定不同的 collection")
+                    return item
+                if item.collection == library.collection or _same_name(item, library):
+                    raise RAGLibraryError("同名语料库已存在，请刷新后重试")
+            self._write([*items, library], deleted=deleted)
+            return library
 
     def register_collection(
         self,
@@ -123,6 +167,7 @@ class RAGLibraryRegistry:
         name: str,
         collection: str,
         scope: RAGLibraryScope = "global",
+        owner_project_id: str | None = None,
     ) -> tuple[RAGLibrary, bool]:
         """把一个**已存在**的 collection 纳管成库，返回 (库, 是否本来就注册过)。
 
@@ -134,8 +179,10 @@ class RAGLibraryRegistry:
         normalized_collection = str(collection or "").strip()
         if not normalized_collection:
             raise RAGLibraryError("collection 不能为空")
-        with self._lock:
-            items = self._read()
+        with self._writing():
+            items, deleted = self.snapshot()
+            if normalized_collection in deleted:
+                raise RAGLibraryError("已删除的语料库不能自动纳管")
             existing = next(
                 (item for item in items if item.collection == normalized_collection), None
             )
@@ -143,28 +190,28 @@ class RAGLibraryRegistry:
                 return existing, True
             library = RAGLibrary(
                 id=f"{scope}_{uuid.uuid4().hex[:12]}",
-                name=(normalized_name or normalized_collection)[:100],
+                name=(normalized_name or normalized_collection)[:MAX_LIBRARY_NAME],
                 scope=scope,
                 collection=normalized_collection,
+                owner_project_id=owner_project_id,
             )
-            self._write([*items, library])
+            library = _distinct_legacy_name(library, items)
+            self._write([*items, library], deleted=deleted)
             return library, False
 
     def deleted_collections(self) -> set[str]:
-        if not self.path.exists():
-            return set()
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
-        return set(raw.get("deleted_collections", []))
+        return self.snapshot()[1]
 
     def claim_project_collection(self, collection: str, project_id: str) -> None:
         """Preserve a legacy project's private collection and its existing alias."""
-        with self._lock:
+        with self._writing():
             items = self._read()
-            self._write([
-                replace(item, scope="special", owner_project_id=project_id)
-                if item.collection == collection and item.owner_project_id is None else item
-                for item in items
-            ])
+            for index, item in enumerate(items):
+                if item.collection == collection and item.owner_project_id is None:
+                    claimed = replace(item, scope="special", owner_project_id=project_id)
+                    items[index] = _distinct_legacy_name(claimed, items)
+                    self._write(items)
+                    return
 
     def _write(self, items: list[RAGLibrary], *, deleted: set[str] | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,35 +237,34 @@ class RAGLibraryRegistry:
         ``clear_alias=True`` 单独表达，否则前端传 null 会被当成没改。
         """
 
-        with self._lock:
+        with self._writing():
             items = self._read()
             target = next((item for item in items if item.id == library_id), None)
             if target is None:
-                raise RAGLibraryError("RAG 库不存在")
+                raise RAGLibraryNotFound("RAG 库不存在")
             normalized_alias = None
             apply_alias = clear_alias
             if alias is not None:
-                normalized_alias = " ".join(alias.split())
-                if len(normalized_alias) > 100 or not _NAME_RE.search(normalized_alias):
-                    raise RAGLibraryError("库名称必须为 1 至 100 个字符")
-                normalized_alias = normalized_alias or None
+                normalized_alias = normalize_library_name(alias)
                 apply_alias = True
             updated = replace(
                 target,
                 alias=normalized_alias if apply_alias else target.alias,
                 disabled=target.disabled if disabled is None else disabled,
             )
+            if apply_alias and any(_same_name(item, updated) for item in items if item.id != library_id):
+                raise RAGLibraryConflict("同名语料库已存在")
             self._write([updated if item.id == library_id else item for item in items])
             return updated
 
     def delete(self, library_id: str) -> RAGLibrary:
         """删除注册记录并返回被删项，供调用方清理 Qdrant collection。"""
 
-        with self._lock:
+        with self._writing():
             items = self._read()
             target = next((item for item in items if item.id == library_id), None)
             if target is None:
-                raise RAGLibraryError("RAG 库不存在")
+                raise RAGLibraryNotFound("RAG 库不存在")
             self._write([item for item in items if item.id != library_id],
                         deleted=self.deleted_collections() | {target.collection})
             return target
@@ -231,18 +277,52 @@ class RAGLibraryRegistry:
         }
 
     def _read(self) -> list[RAGLibrary]:
-        if not self.path.exists():
-            return []
+        return self.snapshot()[0]
+
+    def snapshot(self) -> tuple[list[RAGLibrary], set[str]]:
+        """一次原子读取同时取得登记项和已解除绑定的历史 collection。"""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            values = raw.get("items", [])
-            items = [RAGLibrary(**item) for item in values]
-        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise RAGLibraryError(f"RAG 库注册表读取失败: {exc}") from exc
-        # id 必须唯一；global 不再是单例，所以不再限制 global 的个数。
-        if len({item.id for item in items}) != len(items):
+            raw = read_strict_json(self.path.read_bytes())
+            if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+                raise TypeError("registry")
+            version = raw.get("version", 1)
+            if type(version) is not int or version != 1:
+                raise ValueError("version")
+            items = [RAGLibrary(**item) for item in raw["items"]]
+            deleted = raw.get("deleted_collections", [])
+            if not isinstance(deleted, list) or not all(isinstance(name, str) and name.strip() for name in deleted):
+                raise ValueError("deleted_collections")
+        except FileNotFoundError:
+            return [], set()
+        except (OSError, TypeError, ValueError) as exc:
+            raise RAGLibraryError("RAG 库注册表读取失败") from exc
+        names = {item.collection for item in items}
+        if len({item.id for item in items}) != len(items) or len(names) != len(items) or names.intersection(deleted):
             raise RAGLibraryError("RAG 库注册表内容冲突")
-        return items
+        return items, set(deleted)
+
+
+def _distinct_legacy_name(library: RAGLibrary, items: list[RAGLibrary]) -> RAGLibrary:
+    """Keep every legacy collection accessible when old projects shared a display name."""
+    used = {
+        item.display_name.casefold() for item in items
+        if item.id != library.id and item.scope == library.scope and item.owner_project_id == library.owner_project_id
+    }
+    base = library.display_name
+    if base.casefold() not in used:
+        return library
+    number = 2
+    while True:
+        suffix = f" ({number})"
+        candidate = base[:MAX_LIBRARY_NAME - len(suffix)].rstrip() + suffix
+        if candidate.casefold() not in used:
+            return replace(library, alias=candidate)
+        number += 1
+
+
+def _same_name(left: RAGLibrary, right: RAGLibrary) -> bool:
+    return (left.scope == right.scope and left.owner_project_id == right.owner_project_id
+            and left.display_name.casefold() == right.display_name.casefold())
 
 
 _registry: RAGLibraryRegistry | None = None
@@ -259,6 +339,7 @@ def adopt_collections(
     pairs: Iterable[tuple[str, str]],
     *,
     existing_collections: Collection[str] | None = None,
+    owner_by_collection: Mapping[str, str] | None = None,
 ) -> list[RAGLibrary]:
     """把一批**已存在的 collection** 纳管成具名库，返回这次新纳管的那些。
 
@@ -281,8 +362,11 @@ def adopt_collections(
         if existing_collections is not None and normalized not in existing_collections:
             continue
         try:
+            # Publish ownership with the first write, including when startup gets interrupted.
+            owner = (owner_by_collection or {}).get(normalized)
             library, existed = registry.register_collection(
-                name=name, collection=normalized
+                name=name, collection=normalized, scope="special" if owner else "global",
+                owner_project_id=owner,
             )
         except RAGLibraryError as exc:
             # 单个库纳管失败不该拖垮启动；下一次启动会再试一遍。
@@ -301,6 +385,8 @@ def reset_rag_library_registry() -> None:
 def resolve_collections(
     library_ids: Sequence[str] | None,
     fallback_collection: str | None,
+    *,
+    registry: RAGLibraryRegistry | None = None,
 ) -> list[str]:
     """算出一次检索该查哪些 collection。
 
@@ -314,13 +400,27 @@ def resolve_collections(
     停用的库直接跳过：停用只影响检索，记录和 collection 都留着。
     返回去重后的列表，顺序保持用户勾选的顺序。
     """
-    registry = get_rag_library_registry()
-    by_id = {item.id: item for item in registry.list()}
-    collections: list[str] = []
-    for raw_id in library_ids if library_ids is not None else ():
-        library = by_id.get(str(raw_id).strip())
-        if library is not None and not library.disabled:
-            collections.append(library.collection)
-    if library_ids is None and fallback_collection:
-        collections.append(str(fallback_collection).strip())
-    return list(dict.fromkeys(item for item in collections if item))
+    selected, _ = resolve_project_collections(library_ids, fallback_collection, None, registry=registry)
+    return selected
+
+
+def resolve_project_collections(
+    library_ids: Sequence[str] | None,
+    fallback_collection: str | None,
+    reference_collection: str | None,
+    *,
+    registry: RAGLibraryRegistry | None = None,
+) -> tuple[list[str], str | None]:
+    """Use one registry snapshot for both translation memories and reference material."""
+    items, deleted = (registry or get_rag_library_registry()).snapshot()
+    excluded = deleted | {item.collection for item in items if item.disabled}
+    reference = (reference_collection or "").strip()
+    active_reference = reference if reference and reference not in excluded else None
+    if library_ids is None:
+        fallback = (fallback_collection or "").strip()
+        return ([fallback] if fallback and fallback not in excluded else []), active_reference
+    by_id = {item.id: item.collection for item in items}
+    selected = dict.fromkeys(
+        name for key in library_ids if (name := by_id.get(str(key).strip())) and name not in excluded
+    )
+    return list(selected), active_reference

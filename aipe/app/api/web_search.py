@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_web_search_service
@@ -35,8 +37,8 @@ def _http_error(status_code: int, code: str, message: str) -> HTTPException:
 )
 async def web_search(
     req: WebSearchRequest,
-    svc: WebSearchService = Depends(get_web_search_service),
-    projects: ProjectResourceManager = Depends(get_project_resource_manager),
+    svc: Annotated[WebSearchService, Depends(get_web_search_service)],
+    projects: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> WebSearchResponse:
     provider = req.provider.strip().lower()
     if provider not in {"auto", "bocha"}:

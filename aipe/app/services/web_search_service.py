@@ -15,15 +15,17 @@ import asyncio
 import hashlib
 import json
 import logging
+import tempfile
 import time
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from pydantic import ValidationError
 
 from app.config import Settings
 from app.schemas.web_search import WebSearchResult
+from app.utils.text_utils import read_strict_json
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +72,13 @@ def _cache_key(
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass
+class _SearchFlight:
+    task: asyncio.Task[list[WebSearchResult]]
+    waiters: int = 0
 
 
 class WebSearchService:
@@ -102,7 +110,9 @@ class WebSearchService:
         self._client: httpx.AsyncClient | None = (
             httpx.AsyncClient(timeout=self.timeout) if self.enabled else None
         )
-        self._inflight: dict[str, asyncio.Task[list[WebSearchResult]]] = {}
+        self._inflight: dict[str, _SearchFlight] = {}
+        options = (self.endpoint, self.summary, self.count, self.max_snippets, self.snippet_max_chars)
+        self._cache_signature = hashlib.sha256(json.dumps(options).encode()).hexdigest()
         self._semaphore = asyncio.Semaphore(self.max_concurrent)
 
         if not self.enabled:
@@ -171,21 +181,33 @@ class WebSearchService:
             logger.debug("web_search cache hit key=%s", key)
             return cached[:result_limit]
 
-        # in-flight dedupe：同一 query 进程内并发只发 1 次
-        existing = self._inflight.get(key)
-        if existing is not None:
-            return (await existing)[:result_limit]
-
-        task = asyncio.create_task(
-            self._do_search_strict(key, query_combined=query_combined, cache_query=query)
-        )
-        self._inflight[key] = task
+        flight = self._inflight.get(key)
+        if flight is None:
+            flight = _SearchFlight(asyncio.create_task(
+                self._do_search_strict(key, query_combined=query_combined, cache_query=query)
+            ))
+            self._inflight[key] = flight
+        flight.waiters += 1
         try:
-            return (await task)[:result_limit]
+            # One cancelled translation must not cancel another client's request.
+            results = await asyncio.shield(flight.task)
+            return [result.model_copy() for result in results[:result_limit]]
         finally:
-            self._inflight.pop(key, None)
+            flight.waiters -= 1
+            if not flight.waiters and self._inflight.get(key) is flight:
+                del self._inflight[key]
+                if not flight.task.done():
+                    flight.task.cancel()
+                    await asyncio.gather(flight.task, return_exceptions=True)
 
     async def aclose(self) -> None:
+        self.enabled = False
+        running = [flight.task for flight in self._inflight.values()]
+        self._inflight.clear()
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.gather(*running, return_exceptions=True)
         if self._client is not None:
             await self._client.aclose()
 
@@ -235,7 +257,7 @@ class WebSearchService:
             last_status = status
             if status == 200:
                 try:
-                    body = resp.json()
+                    body = read_strict_json(resp.content)
                     results = self._parse_response_strict(body)
                 except (ValueError, WebSearchInvalidResponse) as exc:
                     self._log_attempt(
@@ -267,14 +289,11 @@ class WebSearchService:
                 ),
             )
 
-            # 4xx（非 429）→ 进程内禁用，避免无效轮询
+            # Only a credential failure applies to unrelated queries.
             if 400 <= status < 500 and status != 429:
-                logger.error(
-                    "bocha 请求失败 status=%d code=web_search_upstream_error；"
-                    "进程内禁用 web search",
-                    status,
-                )
-                self.enabled = False
+                if status in {401, 403}:
+                    self.enabled = False
+                logger.error("bocha 请求失败 status=%d code=web_search_upstream_error", status)
                 raise WebSearchUpstreamError("web search upstream rejected the request")
 
             # 429 / 5xx → 线性退避重试
@@ -367,10 +386,13 @@ class WebSearchService:
         if not path.exists():
             return None
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            payload = raw.get("results") or []
-            return [WebSearchResult(**r) for r in payload]
-        except (OSError, json.JSONDecodeError, ValidationError, TypeError):
+            raw = read_strict_json(path.read_bytes())
+            if (not isinstance(raw, dict) or raw.get("version") != _CACHE_VERSION
+                    or raw.get("settings") != self._cache_signature or raw.get("key") != key
+                    or not isinstance(raw.get("results"), list)):
+                return None
+            return [WebSearchResult.model_validate(item) for item in raw["results"]]
+        except (OSError, ValueError):
             logger.warning("web search 缓存无效 key=%s（视为 miss）", key)
             return None
 
@@ -378,18 +400,27 @@ class WebSearchService:
         if not self.cache_enabled:
             return
         path = self._cache_path(key)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp = None
         body = {
             "version": _CACHE_VERSION,
+            "key": key,
+            "settings": self._cache_signature,
             "cached_at": _now_iso(),
             "query": query,
             "results": [r.model_dump() for r in results],
         }
         try:
-            tmp.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+            with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as fp:
+                tmp = Path(fp.name)
+                json.dump(body, fp, ensure_ascii=False)
             tmp.replace(path)
-        except OSError as exc:
-            logger.warning("web search 写缓存失败 %s: %s（忽略）", path, exc)
+        except (OSError, ValueError) as exc:
+            logger.warning("web search 写缓存失败 key=%s error=%s", key, type(exc).__name__)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("web search 临时文件清理失败 key=%s", key)
 
 
 __all__ = [

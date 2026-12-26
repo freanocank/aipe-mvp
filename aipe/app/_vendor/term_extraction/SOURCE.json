@@ -11,7 +11,9 @@
     "candidate_selection.py": "0e169dab9d3f8658fd525a8aba9cada906b3c6e448c62193934145bbf380c1fa"
   },
   "modified_source_files": [
+    "json_util.py",
     "responses.py",
+    "languages.py",
     "source_records.py",
     "voting.py"
   ],

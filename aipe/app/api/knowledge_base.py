@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
+from app.api.knowledge_documents import knowledge_operation, vector_change
 from app.api.knowledge_documents import router as document_router
 from app.config import Settings, get_settings
+from app.dependencies import check_upload_fields
 from app.errors import TranslationError
 from app.schemas.knowledge_base import (
     KnowledgeBaseListResponse,
@@ -38,9 +42,11 @@ from app.services.project_service import (
     ProjectResourceManager,
     get_project_resource_manager,
 )
-from app.services.rag_service import RAGService, get_rag_service
+from app.services.rag_library_service import resolve_collections
+from app.services.rag_service import RAGService, get_rag_service, search_libraries
 from app.utils.knowledge_parser import KnowledgeParseError, parse_and_chunk_knowledge
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/kb", tags=["knowledge-base"])
 router.include_router(document_router)
 
@@ -48,7 +54,8 @@ router.include_router(document_router)
 async def _collection_state(svc: RAGService) -> dict[str, dict]:
     try:
         return {item["name"]: item for item in await svc.list_collections()}
-    except Exception:  # noqa: BLE001 - 列表接口在 Qdrant 不可用时仍返回持久化文件元数据
+    except Exception:  # 列表接口在 Qdrant 不可用时仍返回持久化文件元数据
+        logger.warning("读取 Qdrant 集合失败，仅返回知识库文件元数据", exc_info=True)
         return {}
 
 
@@ -85,7 +92,7 @@ def _locate_file(registry, file_id: str):
     "/list", response_model=KnowledgeBaseListResponse, summary="列出游戏/本地化知识库"
 )
 async def list_knowledge_bases(
-    svc: RAGService = Depends(get_rag_service),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
 ) -> KnowledgeBaseListResponse:
     registry = get_knowledge_base_registry()
     try:
@@ -101,19 +108,20 @@ async def list_knowledge_bases(
 
 @router.post(
     "/upload",
+    dependencies=[Depends(check_upload_fields)],
     response_model=KnowledgeBaseUploadResponse,
     summary="上传、分块并写入游戏/本地化知识库",
 )
 async def upload_knowledge_base(
+    file: Annotated[UploadFile, File()],
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
     kb_type: str | None = Form(default=None, description="game 或 l10n"),
     type_: str | None = Form(
         default=None, alias="type", description="kb_type 的兼容别名"
     ),
     source_lang: str | None = Form(default=None),
     target_lang: str | None = Form(default=None),
-    file: UploadFile = File(...),
-    svc: RAGService = Depends(get_rag_service),
-    settings: Settings = Depends(get_settings),
 ) -> KnowledgeBaseUploadResponse:
     if kb_type and type_ and kb_type.strip().lower() != type_.strip().lower():
         raise HTTPException(status_code=400, detail="kb_type 与 type 不可冲突")
@@ -157,7 +165,7 @@ async def upload_knowledge_base(
         ) from exc
 
     registry = get_knowledge_base_registry()
-    async with registry.operation_lock:
+    async with knowledge_operation(registry):
         kb = registry.get(resolved_type)
         prepared_record = registry.prepare_file(
             kb_type=resolved_type,
@@ -169,31 +177,31 @@ async def upload_knowledge_base(
             target_lang=resolved_target,
         )
         record = registry.available_upload_record(prepared_record)
-        entries = chunks_to_corpus_entries(chunks, file=record)
-        try:
-            indexed = await svc.index(entries, collection=kb.collection, wait=True)
-            registry.save_source(record, raw)
-            deduplicated = registry.save_file(record)
-        except KnowledgeBaseError as exc:
-            raise HTTPException(
-                status_code=500,
-                detail={"code": "kb_registry_invalid", "message": str(exc)},
-            ) from exc
-        except TranslationError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail={"code": "kb_index_failed", "message": "知识库入库失败"},
-            ) from exc
+        deduplicated = any(item.id == record.id for item in kb.files)
+        indexed = 0
+        if deduplicated:
+            # A repeated upload cannot change the original file's flags,
+            # language pair or chunk boundaries.
+            if not registry.source_path(record).exists():
+                registry.save_source(record, raw)
+        else:
+            entries = chunks_to_corpus_entries(chunks, file=record)
+            with registry.staged_source(record, raw):
+                async with vector_change(svc, kb.collection, record, "upload"):
+                    indexed = await svc.index(entries, collection=kb.collection, wait=True)
+                    if indexed != len(entries):
+                        raise TranslationError("知识库文件未完整入库")
+                    registry.save_file(record)
 
         refreshed = registry.get(resolved_type)
         collections = await _collection_state(svc)
         return KnowledgeBaseUploadResponse(
             kb=_summary(refreshed, collections),
-            file=KnowledgeFileSummary(**record.__dict__),
-            total_chunks=len(chunks),
+            file=_file_summary(record),
+            total_chunks=record.chunks,
             indexed=indexed,
             deduplicated=deduplicated,
-            message="知识库文件已分块并入库",
+            message="已存在相同内容，沿用原文件" if deduplicated else "知识库文件已分块并入库",
         )
 
 
@@ -205,19 +213,24 @@ async def upload_knowledge_base(
 async def update_knowledge_file(
     file_id: str,
     request: KnowledgeFileUpdateRequest,
-    svc: RAGService = Depends(get_rag_service),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
 ) -> KnowledgeBaseListResponse:
     registry = get_knowledge_base_registry()
-    async with registry.operation_lock:
+    async with knowledge_operation(registry):
         try:
             kb, item = _locate_file(registry, file_id)
             if kb is None or item is None:
                 raise KnowledgeBaseError(f"知识库文件不存在: {file_id}")
-            if request.disabled is not None:
-                await svc.set_knowledge_file_disabled(
-                    kb.collection, file_id=file_id, disabled=request.disabled
-                )
-            registry.update_file(file_id, alias=request.alias, disabled=request.disabled)
+            if request.disabled is not None and request.disabled != item.disabled:
+                async with vector_change(svc, kb.collection, item, "toggle"):
+                    applied = await svc.set_knowledge_file_disabled(
+                        kb.collection, file_id=file_id, disabled=request.disabled
+                    )
+                    if not applied:
+                        raise TranslationError("知识库不存在")
+                    registry.update_file(file_id, alias=request.alias, disabled=request.disabled)
+            else:
+                registry.update_file(file_id, alias=request.alias)
             bases = registry.list()
         except KnowledgeBaseError as exc:
             raise HTTPException(
@@ -235,16 +248,17 @@ async def update_knowledge_file(
 )
 async def delete_knowledge_file(
     file_id: str,
-    svc: RAGService = Depends(get_rag_service),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
 ) -> KnowledgeBaseListResponse:
     registry = get_knowledge_base_registry()
-    async with registry.operation_lock:
+    async with knowledge_operation(registry):
         try:
             kb, item = _locate_file(registry, file_id)
             if kb is None or item is None:
                 raise KnowledgeBaseError(f"知识库文件不存在: {file_id}")
-            await svc.delete_knowledge_file_points(kb.collection, file_id=file_id)
-            registry.remove_file(file_id)
+            async with vector_change(svc, kb.collection, item, "delete"):
+                await svc.delete_knowledge_file_points(kb.collection, file_id=file_id)
+                registry.remove_file(file_id)
             bases = registry.list()
         except KnowledgeBaseError as exc:
             raise HTTPException(
@@ -267,13 +281,14 @@ async def delete_knowledge_file(
 )
 async def search_knowledge_bases(
     request: KnowledgeSearchRequest,
-    svc: RAGService = Depends(get_rag_service),
-    projects: ProjectResourceManager = Depends(get_project_resource_manager),
+    svc: Annotated[RAGService, Depends(get_rag_service)],
+    projects: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> KnowledgeSearchResponse:
     registry = get_knowledge_base_registry()
     resolved_source = request.source_lang
     resolved_target = request.target_lang
     collections: dict[str, str] = {}
+    selected: list[str] = []
 
     if "project_rag" in request.kb_scopes:
         try:
@@ -292,7 +307,8 @@ async def search_knowledge_bases(
                 status_code=404,
                 detail={"code": "rag_project_not_found", "message": "RAG 项目不存在"},
             ) from exc
-        if not profile.qdrant_collection:
+        library_ids = getattr(profile, "rag_library_ids", None)
+        if library_ids is None and not profile.qdrant_collection:
             raise HTTPException(
                 status_code=400,
                 detail={
@@ -300,7 +316,8 @@ async def search_knowledge_bases(
                     "message": "RAG 项目未配置 collection",
                 },
             )
-        collections["project_rag"] = profile.qdrant_collection
+        selected = resolve_collections(library_ids, profile.qdrant_collection)
+        collections["project_rag"] = ", ".join(selected)
     else:
         try:
             resolved_source, resolved_target = resolve_optional_language_pair(
@@ -323,16 +340,16 @@ async def search_knowledge_bases(
         if scope in empty_scopes:
             return scope, []
         try:
-            language_filters = (
-                {
-                    "source_lang": resolved_source,
-                    "target_lang": resolved_target,
-                }
-                if scope == "project_rag"
-                else {}
-            )
+            if scope == "project_rag":
+                if not selected:
+                    return scope, []
+                refs, _ = await search_libraries(
+                    svc, request.query, selected, threshold=request.threshold, top_k=request.top_k,
+                    source_lang=resolved_source, target_lang=resolved_target,
+                )
+                return scope, refs
             query = request.query
-            if scope != "project_rag" and request.question and request.question != query:
+            if request.question and request.question != query:
                 query = (request.question + "\n" + query)[:10000]
             results = await svc.search(
                 query,
@@ -340,8 +357,7 @@ async def search_knowledge_bases(
                 top_k=min(request.top_k * 4, 30) if scope == "l10n_kb" else request.top_k,
                 collection=collections[scope],
                 # 知识库文件可以被停用；停用后仍保留记录，但不再被检索命中。
-                exclude_disabled=scope != "project_rag",
-                **language_filters,
+                exclude_disabled=True,
             )
             if scope == "l10n_kb":
                 results = select_localization_references(
@@ -352,7 +368,8 @@ async def search_knowledge_bases(
                     min_similarity=max(0.45, request.threshold),
                 )
             return scope, results
-        except Exception as exc:  # noqa: BLE001 - 多源检索按来源隔离失败
+        except Exception as exc:  # 多源检索按来源隔离失败
+            logger.warning("知识库检索失败 scope=%s", scope, exc_info=True)
             return scope, exc
 
     retrieved = await asyncio.gather(

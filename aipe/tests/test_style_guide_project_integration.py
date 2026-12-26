@@ -32,9 +32,9 @@ def test_project_style_guide_persists_and_is_injected_into_prompt(tmp_path):
 
 
 def test_multilingual_legacy_guides_and_translation_context(tmp_path):
-    from app.services.translation_pipeline import TranslationPipeline
     from app.services.style_guide_service import StyleGuideService
     from app.services.terminology_service import TerminologyService
+    from app.services.translation_pipeline import TranslationPipeline
 
     registry = ProjectRegistry(tmp_path)
     project, profile = registry.create(

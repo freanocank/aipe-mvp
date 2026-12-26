@@ -2,10 +2,10 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.api.rag import stop_background_imports
 from app.api.router import api_router
 from app.config import get_settings
 from app.dependencies import close_runtime_services
@@ -18,7 +18,12 @@ from app.observability import (
 )
 from app.schemas.capabilities import API_VERSION
 from app.services.import_jobs import get_import_job_store
-from app.services.project_service import get_project_registry
+from app.services.project_context_service import ProjectContextError
+from app.services.project_service import (
+    ProjectProfileError,
+    collection_in_use_by_others,
+    get_project_registry,
+)
 from app.services.rag_library_service import adopt_collections, get_rag_library_registry
 from app.services.rag_service import get_rag_service
 from app.services.runtime_config import load_and_apply_on_startup
@@ -54,46 +59,47 @@ async def _adopt_legacy_project_collections() -> None:
     启动跑一遍即可。任何失败都只记日志：纳管是锦上添花，不该拦住服务启动。
     """
     try:
-        # 注意用 registry 而不是 get_project_resource_manager()：后者是它的包装，
-        # 没有 list()。写错的话异常会被下面的 except 吃掉——服务照常启动，功能
-        # 静默不生效，只在日志里留一行 warning。
-        registry = get_project_registry()
-        profiles = registry.list()
-        pairs = [
-            (profile.game or profile.name or project_id, profile.qdrant_collection or "")
-            for project_id, profile in profiles
-        ]
-    except Exception:
+        profiles = get_project_registry().list()
+    except (OSError, RuntimeError, ValueError):
         logger.warning("读取项目档案失败，跳过语料库纳管", exc_info=True)
         return
-    if not pairs:
+    if not profiles:
         return
     try:
         existing = {item["name"] for item in await get_rag_service().list_collections()}
-    except Exception:  # noqa: BLE001 - Qdrant 没起来时下次启动再试
-        logger.warning("Qdrant 不可达，跳过语料库纳管（下次启动会重试）")
+    except Exception:
+        # 纳管是可选的启动步骤，Qdrant 调用失败时保留注册表原状。
+        logger.warning("读取 Qdrant 集合失败，跳过语料库纳管（下次启动会重试）", exc_info=True)
         return
-    adopted = adopt_collections(pairs, existing_collections=existing)
-    # Only claim collections created for one project and never shared elsewhere.
-    # Existing shared resources keep their administrator-managed permissions.
-    libraries = get_rag_library_registry()
-    by_collection = {item.collection: item for item in libraries.list()}
-    for project_id, profile in profiles:
-        library = by_collection.get(profile.qdrant_collection)
-        if not profile.collection_managed or library is None or library.owner_project_id:
-            continue
-        shared = any(other_id != project_id and (
-            other.qdrant_collection == profile.qdrant_collection
-            or library.id in (other.rag_library_ids or [])
-        ) for other_id, other in profiles)
-        if not shared:
-            libraries.claim_project_collection(library.collection, project_id)
-    if adopted:
-        logger.info(
-            "已纳管 %d 个历史项目语料库: %s",
-            len(adopted),
-            "、".join(item.display_name for item in adopted),
-        )
+
+    pairs = [
+        (profile.game or profile.name or project_id, profile.qdrant_collection or "")
+        for project_id, profile in profiles
+    ]
+    owners = {
+        profile.qdrant_collection: project_id
+        for project_id, profile in profiles
+        if profile.collection_managed and profile.qdrant_collection
+        and not collection_in_use_by_others(profiles, project_id, profile.qdrant_collection)
+    }
+    try:
+        adopted = adopt_collections(pairs, existing_collections=existing, owner_by_collection=owners)
+        # Existing registrations can also be shared through the library id.
+        libraries = get_rag_library_registry()
+        for library in libraries.list():
+            owner = owners.get(library.collection)
+            if owner and not library.owner_project_id and not collection_in_use_by_others(
+                profiles, owner, library.collection, library.id
+            ):
+                libraries.claim_project_collection(library.collection, owner)
+        if adopted:
+            logger.info(
+                "已纳管 %d 个历史项目语料库: %s",
+                len(adopted),
+                "、".join(item.display_name for item in adopted),
+            )
+    except (OSError, RuntimeError, ValueError):
+        logger.warning("语料库注册表不可用，下次启动时继续纳管", exc_info=True)
 
 
 @asynccontextmanager
@@ -117,11 +123,14 @@ async def lifespan(app: FastAPI):
     recovered = get_import_job_store().mark_interrupted()
     if recovered:
         logger.warning("启动时回收中断的 RAG 入库任务: %d 个", recovered)
-    await _adopt_legacy_project_collections()
     try:
+        await _adopt_legacy_project_collections()
         yield
     finally:
-        await close_runtime_services()
+        try:
+            await stop_background_imports()
+        finally:
+            await close_runtime_services()
         logger.info("关闭 yanyun-ai-translate")
 
 
@@ -191,6 +200,18 @@ async def translation_error_handler(request: Request, exc: TranslationError) -> 
     )
 
 
+@app.exception_handler(ProjectContextError)
+@app.exception_handler(ProjectProfileError)
+async def project_resource_error_handler(request: Request, exc: ProjectProfileError | ProjectContextError) -> JSONResponse:
+    # Project files may contain internal paths, character names and client text.
+    logger.warning("Invalid project resource type=%s", type(exc).__name__)
+    message = "项目资料缺失或格式无效，请检查项目配置、术语表、风格指南和语境文件"
+    return JSONResponse(
+        status_code=400,
+        content=_error_payload(message, code="project_resource_invalid", message=message),
+    )
+
+
 @app.exception_handler(ProgressConflictError)
 async def progress_conflict_handler(request: Request, exc: ProgressConflictError) -> JSONResponse:
     return JSONResponse(
@@ -229,6 +250,12 @@ async def http_error_handler(request: Request, exc: HTTPException) -> JSONRespon
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # Pydantic includes the full request body for model-level errors. Do not
+    # echo customer documents, credentials or non-serializable input values.
+    details = [
+        {key: error[key] for key in ("loc", "msg", "type") if key in error}
+        for error in exc.errors()
+    ]
     return JSONResponse(
         status_code=422,
         content=_error_payload(
@@ -236,11 +263,11 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
                 "code": "validation_failed",
                 "message": "请求参数校验失败",
                 "request_id": get_request_id(),
-                "details": jsonable_encoder(exc.errors()),
+                "details": details,
             },
             code="validation_failed",
             message="请求参数校验失败",
-            details=jsonable_encoder(exc.errors()),
+            details=details,
         ),
     )
 

@@ -20,6 +20,7 @@ from app.errors import TranslationError
 from app.services.languages import normalize_language_code
 from app.services.llm_service import LLMService
 from app.services.project_service import (
+    ProjectProfileError,
     ProjectResourceManager,
     get_project_resource_manager,
 )
@@ -149,7 +150,7 @@ async def _validated_model_result(
 def linked_terms(payload: LinkedInput, resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)]):
     try:
         return resources.set_linked_terminology(payload.project_id, payload.items)
-    except ValueError as exc:
+    except (ValueError, ProjectProfileError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
