@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 
@@ -19,6 +20,7 @@ class TerminologyService:
     """全局单例，启动时按需 ``load`` 整张术语表。"""
 
     def __init__(self) -> None:
+        self.digest: str | None = None
         self.entries: list[TermEntry] = []
         self.term_dict: dict[str, str] = {}
         self.term_categories: dict[str, list[TermEntry]] = {}
@@ -78,6 +80,12 @@ class TerminologyService:
                 continue
             seen.add(key)
             normalized.append(entry)
+        # Hash all variants once at load time, including category, notes and provenance.
+        digest = hashlib.sha256()
+        for choices in variants.values():
+            for choice in choices:
+                digest.update(choice.model_dump_json().encode())
+        self.digest = digest.hexdigest() if variants else None
         self._variants_by_fold = variants
 
         self.entries = normalized
@@ -133,8 +141,7 @@ class TerminologyService:
                 continue
             seen.add(key)
             # 命中即返回该 source 的**所有**候选，让模型看到全部选择。
-            for entry in self._variants_by_fold.get(key) or []:
-                matches.append(entry)
+            matches.extend(self._variants_by_fold.get(key, ()))
         return matches
 
     # ---------- 查询辅助 ----------

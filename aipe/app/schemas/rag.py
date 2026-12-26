@@ -56,7 +56,7 @@ class CorpusEntry(BaseModel):
 
 class RAGSearchRequest(BaseModel):
     query: str = Field(..., description="检索原文")
-    threshold: float = Field(0.85, ge=0.0, le=1.0)
+    threshold: float | None = Field(None, ge=0.0, le=1.0)
     top_k: int = Field(3, ge=1, le=10)
     collection: str | None = Field(None, description="仅用于旧版兼容；与 scope 互斥")
     scope: Literal["global", "project", "special"] | None = Field(

@@ -97,7 +97,7 @@ def test_translate_file_txt_and_csv_export(tmp_path):
     _override(proc)
     try:
         with TestClient(app) as client:
-            txt = "你好\n世界\n\n燕云".encode("utf-8")
+            txt = "你好\n世界\n\n燕云".encode()
             resp = client.post(
                 "/api/v1/translate/file",
                 files={"file": ("input.txt", txt, "text/plain")},
@@ -274,5 +274,48 @@ def test_translate_file_uses_project_workbook_layout_and_auto_dialog_mode(tmp_pa
         assert speakers == ["奥黛丽", "阿尔杰"]
         assert kwargs["dialog_id"] == "scene.demo"
         assert kwargs["scene_ids"] == ["scene.demo", "scene.demo"]
+    finally:
+        _clear_overrides()
+
+
+def test_translation_rejects_misaligned_rows_before_dispatch(tmp_path):
+    processor = BatchProcessor(FakePipeline(), Settings(progress_dir=str(tmp_path)))
+    _override(processor)
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        for field in (
+            "protected_tokens",
+            "content_types",
+            "dialog_ids",
+            "times",
+            "speakers",
+            "scene_ids",
+            "addressees",
+            "relationship_stages",
+            "scene_tones",
+            "context_notes",
+        ):
+            response = client.post(
+                "/api/v1/translate", json={"texts": ["a"], "dialog_mode": True, field: []}
+            )
+            assert response.status_code == 422, field
+            assert response.json()["detail"] == f"{field} 长度必须与 texts 一致"
+        assert not list(tmp_path.glob("*.progress.json"))
+    finally:
+        _clear_overrides()
+
+
+def test_translation_resume_conflicts_are_http_409_for_both_routes(tmp_path):
+    processor = BatchProcessor(FakePipeline(), Settings(progress_dir=str(tmp_path)))
+    _override(processor)
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        url = "/api/v1/translate"
+        data = {"task_id": "resume"}
+        assert client.post(url, json={**data, "texts": ["a"]}).status_code == 200
+        assert client.post(url, json={**data, "texts": ["b"]}).status_code == 409
+        response = client.post(url + "/file", files={"file": ("input.txt", b"b")}, data=data)
+        assert response.status_code == 409
+        assert client.get(url + "/task/resume").json()["results"][0]["source"] == "a"
     finally:
         _clear_overrides()

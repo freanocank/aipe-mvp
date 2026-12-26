@@ -58,8 +58,8 @@ class TranslationWebSupport:
         ):
             return [], False
         logger.info(
-            "web_search trigger query=%r dense_top1=%s sparse_hits=%d",
-            query[:30],
+            "web_search trigger chars=%d dense_top1=%s sparse_hits=%d",
+            len(query),
             diag.dense_top1,
             diag.sparse_hits,
         )
@@ -68,8 +68,8 @@ class TranslationWebSupport:
                 query,
                 prefix=web_search_prefix,
             )
-        except Exception as exc:
-            logger.warning("web search 异常，降级为空参考: %s", exc)
+        except Exception:
+            logger.exception("web search 异常，降级为空参考")
             references = []
 
         if enable_vision and references and self.vision_svc:
@@ -83,51 +83,6 @@ class TranslationWebSupport:
                     references[0] = first.model_copy(update={"image_analysis": analysis})
         return references, True
 
-    async def _group_web_search(
-        self,
-        cleaned: list[str],
-        *,
-        template_hint: str,
-        term_matches: list[TermEntry],
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_collection: str | None,
-        enable_web_search: bool,
-        user_threshold: float | None,
-        enable_vision: bool = True,
-        web_search_prefix: str | None = None,
-        vision_system_prompt: str | None = None,
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-    ) -> tuple[list[WebSearchResult], bool]:
-        if not self._web_search_active(enable_web_search) or not enable_rag:
-            return [], False
-
-        representative_query = template_hint if template_hint else cleaned[0]
-        try:
-            _, diagnostics = await self.rag_svc.search_with_diagnostics(
-                representative_query,
-                threshold=rag_threshold,
-                top_k=1,
-                collection=rag_collection,
-                source_lang=source_lang,
-                target_lang=target_lang,
-            )
-        except Exception as exc:
-            logger.warning("整组 RAG 诊断查询失败，跳过 web search: %s", exc)
-            return [], False
-
-        return await self._maybe_web_search(
-            representative_query,
-            term_matches=term_matches,
-            diag=diagnostics,
-            enable_web_search=enable_web_search,
-            user_threshold=user_threshold,
-            enable_vision=enable_vision,
-            web_search_prefix=web_search_prefix,
-            vision_system_prompt=vision_system_prompt,
-        )
-
     @staticmethod
     def _term_used_view(term_matches: list[TermEntry]) -> list[dict]:
         output: list[dict] = []
@@ -135,6 +90,10 @@ class TranslationWebSupport:
             item = {"source": entry.source, "target": entry.target}
             if entry.category:
                 item["category"] = entry.category
+            if entry.table:
+                item["table"] = entry.table
+            if entry.notes:
+                item["notes"] = entry.notes
             output.append(item)
         return output
 

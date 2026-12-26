@@ -1,7 +1,10 @@
 import json
 import unittest
 
-from app.services.translation_output import parse_numbered_output, parse_single_llm_output
+from app.services.translation_output import (
+    parse_numbered_output,
+    parse_single_llm_output,
+)
 
 
 class TranslationOutputTests(unittest.TestCase):
@@ -24,6 +27,15 @@ class TranslationOutputTests(unittest.TestCase):
 
     def test_plain_text_is_preserved(self):
         self.assertEqual(parse_single_llm_output('Use {skill_name}.'), ('Use {skill_name}.', None))
+
+    def test_unnamed_placeholders_preserved(self):
+        text = "Received {} items."
+        self.assertEqual(parse_single_llm_output(text), (text, None))
+
+    def test_numbered_rows_reordered_only_when_indexes_are_unique(self):
+        expected = [("A", None), ("B", None)]
+        self.assertEqual(parse_numbered_output("2. B\n1. A", 2), expected)
+        self.assertIsNone(parse_numbered_output("1. A\n1. Wrong\n2. B", 2))
 
 
 if __name__ == "__main__":

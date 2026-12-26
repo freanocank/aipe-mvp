@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 
@@ -45,6 +45,20 @@ class ContentType(str, Enum):
     SPEECH = "话术"
     BESTIARY = "博物(图鉴)"
     UNKNOWN = "未知"
+
+
+def resolve_content_type(hint: str | None) -> ContentType | None:
+    """先匹配完整类型，再从说明中选最长类型名，避免把任务描述识别为任务。"""
+    if not hint:
+        return None
+    value = hint.strip()
+    if value in _VALID_TYPE_VALUES:
+        return ContentType(value)
+    return max(
+        (ct for ct in ContentType if ct != ContentType.UNKNOWN and ct.value in value),
+        key=lambda ct: len(ct.value),
+        default=None,
+    )
 
 
 class ContentTypeMode(str, Enum):
@@ -138,7 +152,7 @@ class StyleGuideService:
             raise StyleGuideError("风格指南内容为空")
         self._rules = text
         self._filename = filename
-        self._loaded_at = datetime.now(timezone.utc)
+        self._loaded_at = datetime.now(UTC)
         self._general_rules, self._type_sections = self._parse_sections(text)
         logger.info(
             "风格指南加载完成: filename=%s chars=%d lines=%d",
@@ -324,8 +338,9 @@ def reset_style_guide_service() -> None:
 
 __all__ = [
     "ContentType",
-    "StyleGuideService",
     "StyleGuideError",
+    "StyleGuideService",
     "get_style_guide_service",
     "reset_style_guide_service",
+    "resolve_content_type",
 ]

@@ -73,10 +73,10 @@ def rag_svc():
 
     async def _cleanup():
         try:
-            await svc._client.delete_collection(svc.collection)  # noqa: SLF001
-        except Exception:
-            pass
-        await svc.aclose()
+            if await svc._client.collection_exists(svc.collection):
+                await svc._client.delete_collection(svc.collection)
+        finally:
+            await svc.aclose()
 
     asyncio.run(_cleanup())
 
@@ -225,14 +225,15 @@ def test_search_with_diagnostics_dense_top1_ignores_threshold(rag_svc: RAGServic
     asyncio.run(
         rag_svc.index([CorpusEntry(source="契丹来犯", target="The Khitan attack")])
     )
-    # 阈值放到非常高 → 融合路的 dense prefetch 不会召回；但诊断查询仍能看到 dense top1
     refs, diag = asyncio.run(
         rag_svc.search_with_diagnostics("契丹来犯", threshold=0.99, top_k=3)
     )
-    # one-hot 自相似 cosine=1.0，等于 0.99 阈值刚好通过；改成不存在的 query 验证诊断不受 threshold 影响
+    assert refs and diag.dense_top1 == pytest.approx(1.0)
+
+    # 正交向量低于召回阈值，独立诊断仍应能读到真实分数。
     refs2, diag2 = asyncio.run(
         rag_svc.search_with_diagnostics("无关字符", threshold=0.99, top_k=3)
     )
-    # 无关 query：dense 不同 one-hot → cosine=0；诊断查询限 limit=1，dense_top1 仍可能是 0 或 None
-    # 关键断言：诊断查询不抛错，且返回结构正确
-    assert isinstance(diag2.sparse_hits, int)
+    assert not refs2
+    assert diag2.dense_top1 == pytest.approx(0.0)
+    assert diag2.sparse_hits == 0

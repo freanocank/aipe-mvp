@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_RAG_THRESHOLD = 0.85
+
 
 class Settings(BaseSettings):
     environment: str = "local"
@@ -52,7 +54,7 @@ class Settings(BaseSettings):
     rag_special_collection: str | None = None
     rag_game_kb_collection: str = "langlobal_game_kb"
     rag_l10n_kb_collection: str = "langlobal_l10n_kb"
-    rag_threshold: float = 0.5
+    rag_threshold: float = DEFAULT_RAG_THRESHOLD
     rag_top_k: int = 3
     rag_search_timeout: float = 8.0
     rag_dense_prefetch: int = 20  # dense 召回送入 RRF 的候选数

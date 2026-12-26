@@ -22,6 +22,7 @@ from app.services.project_service import get_project_registry
 from app.services.rag_library_service import adopt_collections, get_rag_library_registry
 from app.services.rag_service import get_rag_service
 from app.services.runtime_config import load_and_apply_on_startup
+from app.utils.progress_tracker import ProgressConflictError
 
 settings = get_settings()
 configure_logging(
@@ -62,7 +63,7 @@ async def _adopt_legacy_project_collections() -> None:
             (profile.game or profile.name or project_id, profile.qdrant_collection or "")
             for project_id, profile in profiles
         ]
-    except Exception:  # noqa: BLE001 - 档案坏了也不该拖垮启动
+    except Exception:
         logger.warning("读取项目档案失败，跳过语料库纳管", exc_info=True)
         return
     if not pairs:
@@ -187,6 +188,14 @@ async def translation_error_handler(request: Request, exc: TranslationError) -> 
             code="translation_failed",
             message="翻译处理失败",
         ),
+    )
+
+
+@app.exception_handler(ProgressConflictError)
+async def progress_conflict_handler(request: Request, exc: ProgressConflictError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=_error_payload(str(exc), code="progress_conflict", message=str(exc)),
     )
 
 

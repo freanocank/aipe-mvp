@@ -8,12 +8,15 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from app.services.project_service import ProjectProfile
 
 from app.schemas.rag import RAGSearchResult
 from app.schemas.terminology import TermEntry
 from app.schemas.web_search import WebSearchResult
-from app.services.project_service import ProjectRegistry, ProjectResourceManager
+from app.services.project_service import (
+    ProjectProfile,
+    ProjectRegistry,
+    ProjectResourceManager,
+)
 from app.services.rag_service import RAGDiagnostics
 from app.services.reference_corpus_service import (
     ReferenceCorpusHit,
@@ -720,7 +723,7 @@ def test_translate_group_llm_error_falls_back_to_singles():
             raise TranslationError("[ERROR: AI_FAIL] simulated group failure")
         return "fallback ok"
 
-    pipe, _, _, llm = _make_pipeline(llm_response_fn=respond)
+    pipe, _, _, _ = _make_pipeline(llm_response_fn=respond)
     results = asyncio.run(pipe.translate_group(["a", "b"]))
 
     assert len(results) == 2
@@ -751,7 +754,7 @@ def test_translate_group_parser_numbered_variants():
     """`1)` `1：` `1、` 都应该被接受。"""
     sources = ["a", "b", "c"]
     response = "1) Alpha\n2： Beta\n3、 Gamma"
-    pipe, _, _, llm = _make_pipeline(llm_response_fn=lambda m: response)
+    pipe, _, _, _ = _make_pipeline(llm_response_fn=lambda m: response)
     results = asyncio.run(pipe.translate_group(sources))
     assert [r.translation for r in results] == ["Alpha", "Beta", "Gamma"]
 
@@ -938,7 +941,7 @@ def test_translate_dialog_speaker_length_mismatch_raises():
 
 def test_translate_dialog_accepts_non_1n_numbering():
     """回归：LLM 把游戏内部 time 数值当行号回写（如 11000-11005，跳过 11003），
-    只要行数等于 N 就按位置映射。"""
+    仅接受与输入完全匹配的时间码。"""
     sources = [
         "只那么点人能出去……哎……",
         "这……这可怎么好……",
@@ -954,7 +957,7 @@ def test_translate_dialog_accepts_non_1n_numbering():
         "11004. No - whoever draws, draws. Same as always\n"
         "11005. Don't weep. Those who stay..."
     )
-    pipe, _, _, llm = _make_pipeline(llm_response_fn=lambda m: response)
+    pipe, _, _, _ = _make_pipeline(llm_response_fn=lambda m: response)
 
     results = asyncio.run(
         pipe.translate_dialog(
@@ -1224,3 +1227,133 @@ def test_web_search_custom_threshold_overrides_default():
         )
     )
     assert web.calls == []  # 阈值放宽到 0.4，0.5 ≥ 0.4 → 不触发
+
+
+def test_group_fallback_keeps_locked_rows_without_retrying_tm():
+    exact = RAGSearchResult(source="源1", target="TM 1", score=1.0)
+    for failure in ("bad numbering", "1. A\n1. B\n2. C"):
+        rag = FakeRAG(exact_results_by_query={"源1": [exact]})
+        responses = iter([failure, "AI 2"])
+        llm = FakeLLM(response_fn=lambda _, responses=responses: next(responses))
+        pipe = TranslationPipeline(TerminologyService(), rag, StyleGuideService(), llm)
+        results = asyncio.run(
+            pipe.translate_group(
+                ["源1", "源2"],
+                content_type=ContentType.UI,
+                enable_rag=False,
+                use_tm_exact_match=True,
+            )
+        )
+        assert [r.translation for r in results] == ["TM 1", "AI 2"]
+        assert [r.tm_exact_match_used for r in results] == [True, False]
+        assert rag.exact_batch_calls == [(["源1", "源2"], "default", 1)]
+        assert len(llm.calls) == 2
+
+
+def test_empty_or_invalid_structured_translation_is_never_successful():
+    for raw in (
+        " ",
+        '{"translation": null}',
+        '{"translation": " "}',
+        '{"translation": []}',
+        '{"reason": "no translation"}',
+        '{"translation": "unfinished',
+    ):
+        pipe, *_ = _make_pipeline(llm_response_fn=lambda _, raw=raw: raw)
+        result = asyncio.run(pipe.translate_single("源"))
+        assert result.status == "error", raw
+
+
+def test_invalid_dialog_translation_fails_segment_without_single_retry():
+    pipe, _, _, llm = _make_pipeline(llm_response_fn=lambda _: '1. OK\n2. {"translation":null}')
+    results = asyncio.run(pipe.translate_dialog(["a", "b"], ["甲", "乙"]))
+    assert [result.status for result in results] == ["error", "error"]
+    assert len(llm.calls) == 1
+
+
+def test_classification_prefers_specific_type_in_free_text():
+    pipe, _, _, llm = _make_pipeline()
+    llm.classify_fn = lambda _: "类型为外观描述。"
+    result = asyncio.run(pipe.translate_single("一件衣服"))
+    assert result.content_type == "外观描述"
+
+
+def test_web_search_requires_completed_rag_diagnostics():
+    for enabled, failure in [(False, None), (True, RuntimeError("offline"))]:
+        web = FakeWebSearch()
+        pipe, *_ = _make_pipeline(web_search=web, rag_exc=failure)
+        result = asyncio.run(
+            pipe.translate_single("新词", enable_rag=enabled, enable_web_search=True)
+        )
+        assert result.status == "success"
+        assert result.web_search_triggered is False
+        assert web.calls == []
+
+
+def test_dialog_rag_reuses_representative_and_repeated_lines():
+    web = FakeWebSearch()
+    pipe, _, rag, _ = _make_pipeline(
+        diagnostics=_weak_recall_diag(),
+        web_search=web,
+        llm_response_fn=lambda _: "1. A\n2. B\n3. C",
+    )
+    results = asyncio.run(
+        pipe.translate_dialog(
+            ["同一句", "第二句", "同一句"],
+            ["甲", "甲", "乙"],
+            enable_web_search=True,
+        )
+    )
+    assert [r.translation for r in results] == ["A", "B", "C"]
+    assert sorted(q for q, *_ in rag.calls) == sorted(["同一句", "第二句"])
+    assert rag.diag_calls == web.calls == ["同一句"]
+
+
+def test_group_uses_template_only_for_diagnostics():
+    web = FakeWebSearch()
+    pipe, _, rag, _ = _make_pipeline(
+        diagnostics=_weak_recall_diag(),
+        web_search=web,
+        llm_response_fn=lambda _: "1. A\n2. B",
+    )
+    rag._by_query = {
+        "购买…": [RAGSearchResult(source="模板", target="Template", score=1)],
+        "购买甲": [RAGSearchResult(source="甲", target="A", score=0.9)],
+    }
+    results = asyncio.run(pipe.translate_group(["购买甲", "购买乙"], enable_web_search=True))
+    assert rag.diag_calls == web.calls == ["购买…"]
+    assert [ref["source"] for ref in results[0].rag_references] == ["甲"]
+
+
+def test_term_match_skips_redundant_rag_diagnostics():
+    web = FakeWebSearch()
+    pipe, _, rag, _ = _make_pipeline(
+        terms=[TermEntry(source="契丹", target="Khitan")],
+        web_search=web,
+        llm_response_fn=lambda _: "1. A\n2. B",
+    )
+    asyncio.run(pipe.translate_group(["契丹来犯", "契丹撤退"], enable_web_search=True))
+    assert len(rag.calls) == 2
+    assert rag.diag_calls == web.calls == []
+
+
+def test_partial_library_failure_keeps_examples_without_external_search(monkeypatch):
+    from dataclasses import replace
+
+    web = FakeWebSearch()
+    pipe, _, rag, _ = _make_pipeline(web_search=web)
+    project = pipe._resolve_project(None, None, source_lang="zh", target_lang="en")
+    project = replace(project, rag_collections=("available", "offline"))
+    monkeypatch.setattr(pipe, "_resolve_project", lambda *args, **kwargs: project)
+
+    async def search(query, *, collection, **kwargs):
+        if collection == "offline":
+            raise RuntimeError("offline")
+        return [RAGSearchResult(source=query, target="example", score=0.42)], _weak_recall_diag()
+
+    monkeypatch.setattr(rag, "search_with_diagnostics", search)
+    result = asyncio.run(pipe.translate_single("示例", enable_web_search=True))
+    assert result.rag_references[0]["target"] == "example"
+    assert "部分参考资料读取失败" in result.translation_reason
+    assert result.web_search_triggered is False
+    assert not web.calls

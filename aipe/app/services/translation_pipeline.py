@@ -3,16 +3,19 @@
 术语命中结果与 RAG 检索结果一同作为 Prompt 的参考段，由 LLM 结合语境决定是否采用，
 避免占位符强替换带来的"硬翻译"。
 
-提供两条调用路径：
+提供三条调用路径：
 - ``translate_single``：单句无状态端到端翻译（默认路径）
 - ``translate_group``：整组并排翻译（结构高度相似的句子用同一目标语句式，保证一致性）
+- ``translate_dialog``：保留人物与场景信息，整段翻译
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from copy import copy
 from dataclasses import dataclass, replace
+from typing import TypedDict, Unpack
 
 from app.errors import TranslationError
 from app.schemas.rag import RAGSearchResult
@@ -29,14 +32,18 @@ from app.services.project_service import ProjectResourceManager
 from app.services.rag_library_service import resolve_collections
 from app.services.rag_service import RAGDiagnostics, RAGService
 from app.services.reference_corpus_service import ReferenceCorpusService
-from app.services.style_guide_service import ContentType, StyleGuideService
+from app.services.style_guide_service import (
+    ContentType,
+    StyleGuideService,
+    resolve_content_type,
+)
 from app.services.terminology_service import TerminologyService
 from app.services.translation_memory import TMExactMatchResolver, merge_exact_results
 from app.services.translation_output import (
     extract_image_analysis,
     parse_numbered_output,
-    parse_numbered_output_positional,
     parse_single_llm_output,
+    valid_translation,
 )
 from app.services.translation_prompts import (
     BASE_SYSTEM,
@@ -51,6 +58,49 @@ from app.services.web_search_service import WebSearchService
 from app.utils.cluster import common_template_repr
 
 logger = logging.getLogger(__name__)
+
+
+class TranslationOptions(TypedDict, total=False):
+    """各条翻译路径和断点校验共用同一份请求参数。"""
+
+    project_id: str | None
+    source_lang: str | None
+    target_lang: str | None
+    rag_collection: str | None
+    enable_rag: bool
+    rag_threshold: float | None
+    rag_top_k: int | None
+    enable_web_search: bool
+    web_search_dense_threshold: float | None
+    enable_vision: bool
+    use_tm_exact_match: bool
+
+
+class _DialogContext(TypedDict):
+    speakers: list[str | None]
+    addressees: list[str | None] | None
+    dialog_id: str | None
+    scene_ids: list[str | None] | None
+    relationship_stages: list[str | None] | None
+    scene_tones: list[str | None] | None
+    context_notes: list[str | None] | None
+
+
+@dataclass(frozen=True)
+class _References:
+    rag: list[RAGSearchResult]
+    web: list[WebSearchResult]
+    web_triggered: bool | None
+    warning: str | None = None
+
+
+class _ResultMetadata(TypedDict):
+    content_type: str
+    terminology_used: list[dict]
+    rag_references: list[dict] | None
+    web_references: list[dict] | None
+    web_search_triggered: bool | None
+    image_analysis: str | None
 
 
 @dataclass(frozen=True)
@@ -97,6 +147,26 @@ class TranslationPipeline(TranslationWebSupport):
         self.vision_svc = vision_svc
         self.project_resources = project_resources
         self.reference_corpus_svc = reference_corpus_svc
+        self._batch_context: _ProjectContext | None = None
+
+    def for_batch(self, options: TranslationOptions) -> TranslationPipeline:
+        """Share provider clients, but pin the selected resources for this batch only."""
+        context = self._resolve_project(
+            options.get("project_id"),
+            options.get("rag_collection"),
+            source_lang=options.get("source_lang"),
+            target_lang=options.get("target_lang"),
+        )
+        batch = copy(self)
+        # load() replaces each index. A shallow snapshot keeps the old indices alive
+        # even if an upload reloads the global service in place.
+        batch._batch_context = replace(context, terminology_svc=copy(context.terminology_svc))
+        return batch
+
+    @property
+    def glossary_digest(self) -> str | None:
+        svc = self._batch_context.terminology_svc if self._batch_context else self.terminology_svc
+        return svc.digest
 
     # ---------- 单句路径 ----------
 
@@ -140,7 +210,7 @@ class TranslationPipeline(TranslationWebSupport):
                 error_msg="empty input",
             )
 
-        project_ctx = self._resolve_project(
+        project_ctx = self._batch_context or self._resolve_project(
             project_id,
             rag_collection,
             source_lang=source_lang,
@@ -161,7 +231,7 @@ class TranslationPipeline(TranslationWebSupport):
                     target_lang=project_ctx.target_lang,
                 )
             )[0]
-            if direct is not None:
+            if direct is not None and valid_translation(direct.translation, protected_tokens):
                 return direct
 
         # Step 0: 文本类型分类（传入时跳过，否则 LLM 预分类）
@@ -182,46 +252,17 @@ class TranslationPipeline(TranslationWebSupport):
         # Step 1: 术语命中匹配（仅作为 Prompt 参考段，不修改原文）
         term_matches = project_ctx.terminology_svc.find_matches(source)
 
-        # Step 2: RAG 检索（异常降级为空参考）
-        reference_warning = None
-        references: list[RAGSearchResult] = []
-        diag: RAGDiagnostics = RAGDiagnostics(dense_top1=None, sparse_hits=0)
-        if enable_rag:
-            try:
-                if self._web_search_active(enable_web_search):
-                    references, diag = await self._search_with_diagnostics_multi(
-                        source,
-                        collections=rag_collections,
-                        threshold=rag_threshold,
-                        top_k=rag_top_k,
-                        source_lang=project_ctx.source_lang,
-                        target_lang=project_ctx.target_lang,
-                    )
-                else:
-                    references = await self.rag_svc.search_collections(
-                        source,
-                        rag_collections,
-                        threshold=rag_threshold,
-                        top_k=rag_top_k,
-                        source_lang=project_ctx.source_lang,
-                        target_lang=project_ctx.target_lang,
-                    )
-            except Exception as exc:
-                reference_warning = "参考资料读取失败，本次未使用资料参考"
-                logger.warning("RAG 检索失败，跳过参考: %s", exc)
-                references = []
-                diag = RAGDiagnostics(dense_top1=None, sparse_hits=0)
-
-        # Step 2.5: Web 搜索兜底（仅在术语 0 命中 + RAG 弱召回 + 用户启用时触发）
-        web_refs, web_triggered = await self._maybe_web_search(
-            source,
-            term_matches=term_matches,
-            diag=diag,
+        refs = await self._collect_references(
+            [source],
+            project_ctx,
+            term_matches,
+            representative=source,
+            enable_rag=enable_rag,
+            threshold=rag_threshold,
+            top_k=rag_top_k,
             enable_web_search=enable_web_search,
-            user_threshold=web_search_dense_threshold,
+            web_search_dense_threshold=web_search_dense_threshold,
             enable_vision=enable_vision,
-            web_search_prefix=project_ctx.web_search_prefix,
-            vision_system_prompt=project_ctx.vision_system_prompt,
         )
 
         # Step 3: Prompt 组装
@@ -251,9 +292,9 @@ class TranslationPipeline(TranslationWebSupport):
         messages = build_single_messages(
             source,
             term_matches,
-            references,
+            refs.rag,
             content_type,
-            web_refs=web_refs,
+            web_refs=refs.web,
             style_guide_svc=project_ctx.style_guide_svc,
             base_system=project_ctx.base_system,
             target_lang=project_ctx.target_lang,
@@ -261,7 +302,7 @@ class TranslationPipeline(TranslationWebSupport):
             protected_tokens=protected_tokens,
         )
 
-        image_analysis = extract_image_analysis(web_refs)
+        metadata = self._result_metadata(content_type, term_matches, refs)
 
         # Step 4: LLM 翻译
         try:
@@ -272,27 +313,37 @@ class TranslationPipeline(TranslationWebSupport):
                 source=source,
                 translation=f"[ERROR: AI_FAIL] {source}",
                 status="error",
-                content_type=content_type.value,
-                terminology_used=self._term_used_view(term_matches),
-                rag_references=self._refs_view(references),
-                web_references=self._web_view(web_refs),
-                web_search_triggered=web_triggered if enable_web_search else None,
-                image_analysis=image_analysis,
+                **metadata,
                 error_msg=str(exc),
             )
 
-        # Step 5: 输出
+        return self._generated_result(
+            source, translation, translation_reason, refs.warning, protected_tokens, metadata
+        )
+
+    @staticmethod
+    def _generated_result(
+        source: str,
+        translation: str,
+        reason: str | None,
+        warning: str | None,
+        tokens: list[str] | None,
+        metadata: _ResultMetadata,
+    ) -> TranslationResult:
+        if not valid_translation(translation, tokens):
+            return TranslationResult(
+                source=source,
+                translation=f"[ERROR: TAG_MISMATCH] {source}",
+                status="error",
+                error_msg="译文未按原样、数量和顺序保留受保护标记",
+                **metadata,
+            )
         return TranslationResult(
             source=source,
             translation=translation,
-            translation_reason="；".join(filter(None, [translation_reason, reference_warning])) or None,
+            translation_reason="；".join(filter(None, [reason, warning])) or None,
             status="success",
-            content_type=content_type.value,
-            terminology_used=self._term_used_view(term_matches),
-            rag_references=self._refs_view(references),
-            web_references=self._web_view(web_refs),
-            web_search_triggered=web_triggered if enable_web_search else None,
-            image_analysis=image_analysis,
+            **metadata,
         )
 
     # ---------- 整组路径 ----------
@@ -325,227 +376,23 @@ class TranslationPipeline(TranslationWebSupport):
         ``enable_web_search=True`` 时只对**代表句**（template_repr 或首句）发一次 Web
         搜索，结果整组共享。
         """
-        if not sources:
-            return []
-        token_lists = protected_tokens or [[] for _ in sources]
-        if len(token_lists) != len(sources):
-            raise ValueError("protected_tokens 长度必须与 sources 一致")
-        if len(sources) == 1:
-            return [
-                await self.translate_single(
-                    sources[0],
-                    protected_tokens=token_lists[0],
-                    enable_rag=enable_rag,
-                    rag_threshold=rag_threshold,
-                    rag_top_k=rag_top_k,
-                    content_type=content_type,
-                    rag_collection=rag_collection,
-                    enable_web_search=enable_web_search,
-                    web_search_dense_threshold=web_search_dense_threshold,
-                    enable_vision=enable_vision,
-                    project_id=project_id,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    use_tm_exact_match=use_tm_exact_match,
-                )
-            ]
-
-        cleaned = [(s or "").strip() for s in sources]
-        project_ctx = self._resolve_project(
-            project_id,
-            rag_collection,
-            source_lang=source_lang,
-            target_lang=target_lang,
-        )
-        enable_web_search = enable_web_search and project_ctx.allow_web_search
-        # 见 translate_single：显式 rag_collection 已在 _resolve_project 里定胜负。
-        rag_collections = project_ctx.rag_collections
-        if not all(cleaned):
-            # 出现空串时回退单句（translate_single 会对空串返回 error 结果）
-            return await self._fallback_singles(
-                sources,
-                protected_tokens=token_lists,
-                enable_rag=enable_rag,
-                rag_threshold=rag_threshold,
-                rag_top_k=rag_top_k,
-                content_type=content_type,
-                rag_collection=rag_collection,
-                enable_web_search=enable_web_search,
-                web_search_dense_threshold=web_search_dense_threshold,
-                enable_vision=enable_vision,
-                project_id=project_id,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                use_tm_exact_match=use_tm_exact_match,
-            )
-
-        direct_results: list[TranslationResult | None] = [None] * len(cleaned)
-        if use_tm_exact_match:
-            direct_results = await self._resolve_tm_exact_matches(
-                cleaned,
-                collections=rag_collections,
-                content_type=content_type,
-                source_lang=project_ctx.source_lang,
-                target_lang=project_ctx.target_lang,
-            )
-            if all(r is not None for r in direct_results):
-                return [r for r in direct_results if r is not None]
-
-        # Step 0: 分类（传入时跳过，否则对代表句预分类）
-        if content_type is None:
-            content_type = await self._classify_text(
-                cleaned[0], style_guide_svc=project_ctx.style_guide_svc
-            )
-            logger.debug(
-                "整组分类完成 size=%d representative_chars=%d type=%s",
-                len(cleaned),
-                len(cleaned[0]),
-                content_type.value,
-            )
-        else:
-            logger.debug(
-                "复用整组分类 size=%d representative_chars=%d type=%s",
-                len(cleaned),
-                len(cleaned[0]),
-                content_type.value,
-            )
-        for direct in direct_results:
-            if direct is not None and direct.content_type is None:
-                direct.content_type = content_type.value
-
-        # Step 1: 术语命中（对每句独立扫描后并集去重，保持出现顺序）
-        term_matches = self._collect_terms(
-            cleaned, terminology_svc=project_ctx.terminology_svc
-        )
-
-        # Step 2: RAG（每句并行检索，按 score 合并去重）
-        reference_warning = None
-        references: list[RAGSearchResult] = []
-        if enable_rag:
-            references, reference_warning = await self._collect_references(
-                cleaned,
-                threshold=rag_threshold,
-                top_k=rag_top_k,
-                collections=rag_collections,
-                source_lang=project_ctx.source_lang,
-                target_lang=project_ctx.target_lang,
-            )
-
-        # Step 2.5: 整组 Web 搜索兜底（只用代表句触发，整组共享一次结果）
-        template_hint = common_template_repr(cleaned)
-        web_refs, web_triggered = await self._group_web_search_multi(
-            cleaned,
-            template_hint=template_hint,
-            term_matches=term_matches,
+        return await self._translate_many(
+            sources,
+            dialog=None,
+            protected_tokens=protected_tokens,
+            content_type=content_type,
             enable_rag=enable_rag,
             rag_threshold=rag_threshold,
-            rag_collections=rag_collections,
+            rag_top_k=rag_top_k,
+            rag_collection=rag_collection,
             enable_web_search=enable_web_search,
-            user_threshold=web_search_dense_threshold,
+            web_search_dense_threshold=web_search_dense_threshold,
             enable_vision=enable_vision,
-            web_search_prefix=project_ctx.web_search_prefix,
-            vision_system_prompt=project_ctx.vision_system_prompt,
-            source_lang=project_ctx.source_lang,
-            target_lang=project_ctx.target_lang,
+            project_id=project_id,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            use_tm_exact_match=use_tm_exact_match,
         )
-
-        # Step 3: 构建整组 prompt
-        profile_context = (
-            project_ctx.context_svc.render(cleaned, content_type=content_type.value)
-            if project_ctx.context_svc is not None
-            else ""
-        )
-        reference_context = await self._reference_context(
-            project_ctx,
-            cleaned,
-            term_matches,
-        )
-        project_context = self._join_context(profile_context, reference_context)
-        messages = build_group_messages(
-            cleaned,
-            term_matches,
-            references,
-            content_type,
-            template_hint,
-            web_refs=web_refs,
-            style_guide_svc=project_ctx.style_guide_svc,
-            base_system=project_ctx.base_system,
-            target_lang=project_ctx.target_lang,
-            locked_tm_results=direct_results,
-            project_context=project_context,
-            protected_tokens=token_lists,
-        )
-
-        # Step 4: LLM 调用
-        try:
-            raw = await self.llm_svc.translate(messages)
-        except TranslationError as exc:
-            logger.warning("整组翻译 LLM 失败，回退单句: %s", exc)
-            fallback_results = await self._fallback_singles(
-                sources,
-                protected_tokens=token_lists,
-                enable_rag=enable_rag,
-                rag_threshold=rag_threshold,
-                rag_top_k=rag_top_k,
-                rag_collection=rag_collection,
-                enable_web_search=enable_web_search,
-                web_search_dense_threshold=web_search_dense_threshold,
-                enable_vision=enable_vision,
-                project_id=project_id,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                content_type=content_type,
-                use_tm_exact_match=use_tm_exact_match,
-            )
-            return merge_exact_results(direct_results, fallback_results)
-
-        # Step 5: 解析编号输出
-        parsed = parse_numbered_output(raw, expected=len(cleaned))
-        if parsed is None:
-            logger.warning(
-                "整组翻译输出解析失败 expected=%d output_chars=%d，回退单句",
-                len(cleaned),
-                len(raw),
-            )
-            fallback_results = await self._fallback_singles(
-                sources,
-                protected_tokens=token_lists,
-                enable_rag=enable_rag,
-                rag_threshold=rag_threshold,
-                rag_top_k=rag_top_k,
-                rag_collection=rag_collection,
-                enable_web_search=enable_web_search,
-                web_search_dense_threshold=web_search_dense_threshold,
-                enable_vision=enable_vision,
-                project_id=project_id,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                content_type=content_type,
-                use_tm_exact_match=use_tm_exact_match,
-            )
-            return merge_exact_results(direct_results, fallback_results)
-
-        term_view = self._term_used_view(term_matches)
-        refs_view = self._refs_view(references)
-        web_view = self._web_view(web_refs)
-        web_triggered_view = web_triggered if enable_web_search else None
-        image_analysis = extract_image_analysis(web_refs)
-        generated_results = [
-            TranslationResult(
-                source=src,
-                translation=tr,
-                translation_reason="；".join(filter(None, [reason, reference_warning])) or None,
-                status="success",
-                content_type=content_type.value,
-                terminology_used=term_view,
-                rag_references=refs_view,
-                web_references=web_view,
-                web_search_triggered=web_triggered_view,
-                image_analysis=image_analysis,
-            )
-            for src, (tr, reason) in zip(cleaned, parsed)
-        ]
-        return merge_exact_results(direct_results, generated_results)
 
     # ---------- 对话路径 ----------
 
@@ -578,104 +425,80 @@ class TranslationPipeline(TranslationWebSupport):
         """整段对话翻译。``sources`` 已按对话发生顺序排列，``speakers`` 与之等长。
 
         失败策略与 ``translate_group`` 不同：LLM 报错或输出对齐解析失败时，整段
-        对话所有句子统一返回 ``status=error``，等待人工检查，**不回退单句**——因为
+        对话未锁定的句子统一返回 ``status=error``，等待人工检查，**不回退单句**——因为
         丢失上下文的单句译文质量反而更差。
 
         ``len(sources) == 1`` 时直接走 ``translate_single`` 路径。
         """
-        if not sources:
-            return []
-        token_lists = protected_tokens or [[] for _ in sources]
-        if len(token_lists) != len(sources):
-            raise ValueError("protected_tokens 长度必须与 sources 一致")
-        if len(speakers) != len(sources):
-            raise ValueError(
-                f"speakers 长度({len(speakers)}) 与 sources 长度({len(sources)}) 不一致"
-            )
         if times is not None and len(times) != len(sources):
-            raise ValueError(
-                f"times 长度({len(times)}) 与 sources 长度({len(sources)}) 不一致"
-            )
-        optional_context = {
-            "addressees": addressees,
-            "scene_ids": scene_ids,
-            "relationship_stages": relationship_stages,
-            "scene_tones": scene_tones,
-            "context_notes": context_notes,
-        }
-        for field_name, values in optional_context.items():
-            if values is not None and len(values) != len(sources):
-                raise ValueError(
-                    f"{field_name} 长度({len(values)}) 与 sources 长度({len(sources)}) 不一致"
-                )
-
-        if len(sources) == 1:
-            return [
-                await self.translate_single(
-                    sources[0],
-                    protected_tokens=token_lists[0],
-                    enable_rag=enable_rag,
-                    rag_threshold=rag_threshold,
-                    rag_top_k=rag_top_k,
-                    content_type=content_type,
-                    rag_collection=rag_collection,
-                    enable_web_search=enable_web_search,
-                    web_search_dense_threshold=web_search_dense_threshold,
-                    enable_vision=enable_vision,
-                    project_id=project_id,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    use_tm_exact_match=use_tm_exact_match,
-                    speaker=speakers[0],
-                    addressee=addressees[0] if addressees else None,
-                    dialog_id=dialog_id,
-                    scene_id=scene_ids[0] if scene_ids else None,
-                    relationship_stage=(
-                        relationship_stages[0] if relationship_stages else None
-                    ),
-                    scene_tone=scene_tones[0] if scene_tones else None,
-                    context_note=context_notes[0] if context_notes else None,
-                )
-            ]
-
-        cleaned = [(s or "").strip() for s in sources]
-        project_ctx = self._resolve_project(
-            project_id,
-            rag_collection,
+            raise ValueError("times 长度必须与 sources 一致")
+        dialog = _DialogContext(
+            speakers=speakers,
+            addressees=addressees,
+            dialog_id=dialog_id,
+            scene_ids=scene_ids,
+            relationship_stages=relationship_stages,
+            scene_tones=scene_tones,
+            context_notes=context_notes,
+        )
+        for name, values in dialog.items():
+            if isinstance(values, list) and len(values) != len(sources):
+                raise ValueError(f"{name} 长度必须与 sources 一致")
+        return await self._translate_many(
+            sources,
+            dialog=dialog,
+            times=times,
+            protected_tokens=protected_tokens,
+            content_type=content_type,
+            enable_rag=enable_rag,
+            rag_threshold=rag_threshold,
+            rag_top_k=rag_top_k,
+            rag_collection=rag_collection,
+            enable_web_search=enable_web_search,
+            web_search_dense_threshold=web_search_dense_threshold,
+            enable_vision=enable_vision,
+            project_id=project_id,
             source_lang=source_lang,
             target_lang=target_lang,
+            use_tm_exact_match=use_tm_exact_match,
         )
-        enable_web_search = enable_web_search and project_ctx.allow_web_search
-        # 见 translate_single：显式 rag_collection 已在 _resolve_project 里定胜负。
-        rag_collections = project_ctx.rag_collections
-        if not all(cleaned):
-            # 出现空句时退化为单句路径，translate_single 会对空串返回 error
+
+    async def _translate_many(
+        self,
+        sources: list[str],
+        *,
+        dialog: _DialogContext | None,
+        times: list[float | None] | None = None,
+        protected_tokens: list[list[str]] | None,
+        content_type: ContentType | None,
+        **options: Unpack[TranslationOptions],
+    ) -> list[TranslationResult]:
+        """模板组与对话共用检索和生成流程，分别选择提示词、编号规则与失败策略。"""
+        if protected_tokens is not None and len(protected_tokens) != len(sources):
+            raise ValueError("protected_tokens 长度必须与 sources 一致")
+        if not sources:
+            return []
+        cleaned = [(source or "").strip() for source in sources]
+        if len(cleaned) == 1 or not all(cleaned):
             return await self._fallback_singles(
                 sources,
-                protected_tokens=token_lists,
-                enable_rag=enable_rag,
-                rag_threshold=rag_threshold,
-                rag_top_k=rag_top_k,
+                protected_tokens=protected_tokens,
                 content_type=content_type,
-                rag_collection=rag_collection,
-                enable_web_search=enable_web_search,
-                web_search_dense_threshold=web_search_dense_threshold,
-                enable_vision=enable_vision,
-                project_id=project_id,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                use_tm_exact_match=use_tm_exact_match,
-                speakers=speakers,
-                addressees=addressees,
-                dialog_id=dialog_id,
-                scene_ids=scene_ids,
-                relationship_stages=relationship_stages,
-                scene_tones=scene_tones,
-                context_notes=context_notes,
+                **(dialog or {}),
+                **options,
             )
 
+        project_ctx = self._batch_context or self._resolve_project(
+            options.get("project_id"),
+            options.get("rag_collection"),
+            source_lang=options.get("source_lang"),
+            target_lang=options.get("target_lang"),
+        )
+        enable_web_search = options.get("enable_web_search", False) and project_ctx.allow_web_search
+        enable_rag = options.get("enable_rag", True)
+        rag_collections = project_ctx.rag_collections
         direct_results: list[TranslationResult | None] = [None] * len(cleaned)
-        if use_tm_exact_match:
+        if options.get("use_tm_exact_match"):
             direct_results = await self._resolve_tm_exact_matches(
                 cleaned,
                 collections=rag_collections,
@@ -683,6 +506,10 @@ class TranslationPipeline(TranslationWebSupport):
                 source_lang=project_ctx.source_lang,
                 target_lang=project_ctx.target_lang,
             )
+            for i, direct in enumerate(direct_results):
+                tokens = protected_tokens[i] if protected_tokens else None
+                if direct is not None and not valid_translation(direct.translation, tokens):
+                    direct_results[i] = None
             if all(r is not None for r in direct_results):
                 return [r for r in direct_results if r is not None]
 
@@ -696,52 +523,26 @@ class TranslationPipeline(TranslationWebSupport):
                 direct.content_type = content_type.value
 
         # Step 1: 术语命中并集
-        term_matches = self._collect_terms(
-            cleaned, terminology_svc=project_ctx.terminology_svc
-        )
+        row_terms = [project_ctx.terminology_svc.find_matches(src) for src in cleaned]
+        term_matches = self._collect_terms(row_terms)
 
-        # Step 2: RAG
-        reference_warning = None
-        references: list[RAGSearchResult] = []
-        if enable_rag:
-            references, reference_warning = await self._collect_references(
-                cleaned,
-                threshold=rag_threshold,
-                top_k=rag_top_k,
-                collections=rag_collections,
-                source_lang=project_ctx.source_lang,
-                target_lang=project_ctx.target_lang,
-            )
-
-        # Step 2.5: 对话 Web 搜索兜底（用首句作代表句，整段共享）
-        web_refs, web_triggered = await self._group_web_search_multi(
+        template_hint = "" if dialog else common_template_repr(cleaned)
+        refs = await self._collect_references(
             cleaned,
-            template_hint="",
-            term_matches=term_matches,
+            project_ctx,
+            term_matches,
+            representative=template_hint or cleaned[0],
             enable_rag=enable_rag,
-            rag_threshold=rag_threshold,
-            rag_collections=rag_collections,
+            threshold=options.get("rag_threshold"),
+            top_k=options.get("rag_top_k"),
             enable_web_search=enable_web_search,
-            user_threshold=web_search_dense_threshold,
-            enable_vision=enable_vision,
-            web_search_prefix=project_ctx.web_search_prefix,
-            vision_system_prompt=project_ctx.vision_system_prompt,
-            source_lang=project_ctx.source_lang,
-            target_lang=project_ctx.target_lang,
+            web_search_dense_threshold=options.get("web_search_dense_threshold"),
+            enable_vision=options.get("enable_vision", True),
         )
 
-        # Step 3: 对话 prompt（times 仅用于排序，不进 prompt）
         profile_context = (
             project_ctx.context_svc.render(
-                cleaned,
-                content_type=content_type.value,
-                speakers=speakers,
-                addressees=addressees,
-                dialog_id=dialog_id,
-                scene_ids=scene_ids,
-                relationship_stages=relationship_stages,
-                scene_tones=scene_tones,
-                context_notes=context_notes,
+                cleaned, content_type=content_type.value, **(dialog or {})
             )
             if project_ctx.context_svc is not None
             else ""
@@ -750,123 +551,106 @@ class TranslationPipeline(TranslationWebSupport):
             project_ctx,
             cleaned,
             term_matches,
-            identity_values=[*(speakers or []), *(addressees or [])],
-            scene_keys=[dialog_id, *(scene_ids or [])],
+            identity_values=dialog["speakers"] + (dialog["addressees"] or []) if dialog else None,
+            scene_keys=[dialog["dialog_id"], *(dialog["scene_ids"] or [])] if dialog else None,
         )
-        project_context = self._join_context(profile_context, reference_context)
-        messages = build_dialog_messages(
-            cleaned,
-            speakers,
-            term_matches,
-            references,
-            content_type,
-            dialog_id,
-            web_refs=web_refs,
-            style_guide_svc=project_ctx.style_guide_svc,
-            base_system=project_ctx.base_system,
-            target_lang=project_ctx.target_lang,
-            locked_tm_results=direct_results,
-            project_context=project_context,
-            protected_tokens=token_lists,
-        )
+        prompt_options = {
+            "web_refs": refs.web,
+            "style_guide_svc": project_ctx.style_guide_svc,
+            "base_system": project_ctx.base_system,
+            "target_lang": project_ctx.target_lang,
+            "locked_tm_results": direct_results,
+            "project_context": self._join_context(profile_context, reference_context),
+            "protected_tokens": protected_tokens,
+        }
+        if dialog:
+            messages = build_dialog_messages(
+                cleaned,
+                dialog["speakers"],
+                term_matches,
+                refs.rag,
+                content_type,
+                dialog["dialog_id"],
+                **prompt_options,
+            )
+        else:
+            messages = build_group_messages(
+                cleaned,
+                term_matches,
+                refs.rag,
+                content_type,
+                template_hint,
+                **prompt_options,
+            )
 
-        term_view = self._term_used_view(term_matches)
-        refs_view = self._refs_view(references)
-        web_view = self._web_view(web_refs)
-        web_triggered_view = web_triggered if enable_web_search else None
-        image_analysis = extract_image_analysis(web_refs)
-
-        # Step 4: LLM
+        shared = self._result_metadata(content_type, [], refs)
+        row_metadata = [
+            _ResultMetadata(**{**shared, "terminology_used": self._term_used_view(terms)})
+            for terms in row_terms
+        ]
         try:
             raw = await self.llm_svc.translate(messages)
         except TranslationError as exc:
-            logger.warning(
-                "对话翻译 LLM 失败 dialog_id=%s n=%d: %s", dialog_id, len(cleaned), exc
-            )
-            error_results = self._dialog_error_results(
-                cleaned,
-                content_type,
-                term_view,
-                refs_view,
-                reason="DIALOG_LLM_FAIL",
-                error_msg=str(exc),
-                web_view=web_view,
-                web_triggered=web_triggered_view,
-                image_analysis=image_analysis,
-            )
-            return merge_exact_results(direct_results, error_results)
+            parsed = None
+            error_code = "DIALOG_LLM_FAIL"
+            error_msg = str(exc)
+        else:
+            parsed = parse_numbered_output(raw, expected=len(cleaned), times=times)
+            error_code = "DIALOG_PARSE_FAIL"
+            error_msg = f"对话整段输出解析失败（期望 {len(cleaned)} 行）"
 
-        # Step 5: 解析编号输出
-        # 对话路径不强求编号为 {1..N}：LLM 可能保留 time 风格的数字（如游戏内部的
-        # 时间码）。只要求 N 行编号、按顺序映射到 N 个原文位置即可。
-        parsed = parse_numbered_output_positional(raw, expected=len(cleaned))
         if parsed is None:
+            if dialog is None:
+                # 整组已做过一次 TM 查询。锁定行直接返回，其余行只重试生成。
+                logger.warning("整组翻译或解析失败，回退单句 size=%d", len(cleaned))
+                return await self._fallback_singles(
+                    sources,
+                    protected_tokens=protected_tokens,
+                    content_type=content_type,
+                    direct_results=direct_results,
+                    **options,
+                )
             logger.warning(
-                "对话翻译输出解析失败 dialog_id=%s expected=%d output_chars=%d",
-                dialog_id,
+                "对话翻译失败 dialog_id=%s n=%d code=%s",
+                dialog["dialog_id"],
                 len(cleaned),
-                len(raw),
+                error_code,
             )
-            error_results = self._dialog_error_results(
-                cleaned,
-                content_type,
-                term_view,
-                refs_view,
-                reason="DIALOG_PARSE_FAIL",
-                error_msg=f"对话整段输出解析失败（期望 {len(cleaned)} 行）",
-                web_view=web_view,
-                web_triggered=web_triggered_view,
-                image_analysis=image_analysis,
-            )
+            error_results = [
+                TranslationResult(
+                    source=src,
+                    translation=f"[ERROR: {error_code}] {src}",
+                    status="error",
+                    error_msg=error_msg,
+                    **metadata,
+                )
+                for src, metadata in zip(cleaned, row_metadata, strict=True)
+            ]
             return merge_exact_results(direct_results, error_results)
 
-        generated_results = [
-            TranslationResult(
-                source=src,
-                translation=tr,
-                translation_reason="；".join(filter(None, [reason, reference_warning])) or None,
-                status="success",
-                content_type=content_type.value,
-                terminology_used=term_view,
-                rag_references=refs_view,
-                web_references=web_view,
-                web_search_triggered=web_triggered_view,
-                image_analysis=image_analysis,
-            )
-            for src, (tr, reason) in zip(cleaned, parsed)
-        ]
-        return merge_exact_results(direct_results, generated_results)
+        results = []
+        for i, (translation, reason) in enumerate(parsed):
+            direct = direct_results[i]
+            results.append(direct if direct is not None else self._generated_result(
+                cleaned[i], translation, reason, refs.warning,
+                protected_tokens[i] if protected_tokens else None, row_metadata[i],
+            ))
+        return results
 
-    @staticmethod
-    def _dialog_error_results(
-        cleaned: list[str],
+    def _result_metadata(
+        self,
         content_type: ContentType,
-        term_view: list[dict],
-        refs_view: list[dict] | None,
-        *,
-        reason: str,
-        error_msg: str,
-        web_view: list[dict] | None = None,
-        web_triggered: bool | None = None,
-        image_analysis: str | None = None,
-    ) -> list[TranslationResult]:
-        return [
-            TranslationResult(
-                source=src,
-                translation=f"[ERROR: {reason}] {src}",
-                status="error",
-                content_type=content_type.value,
-                terminology_used=term_view,
-                rag_references=refs_view,
-                web_references=web_view,
-                web_search_triggered=web_triggered,
-                image_analysis=image_analysis,
-                error_msg=error_msg,
-            )
-            for src in cleaned
-        ]
-
-    # ---------- helpers ----------
+        terms: list[TermEntry],
+        refs: _References,
+    ) -> _ResultMetadata:
+        return _ResultMetadata(
+            content_type=content_type.value,
+            terminology_used=self._term_used_view(terms),
+            rag_references=self._refs_view(refs.rag),
+            web_references=self._web_view(refs.web),
+            web_search_triggered=refs.web_triggered,
+            image_analysis=extract_image_analysis(refs.web),
+        )
 
     def _resolve_project(
         self,
@@ -1014,8 +798,8 @@ class TranslationPipeline(TranslationWebSupport):
                 chapter_numbers=chapter_numbers,
                 top_k=top_k,
             )
-        except Exception as exc:
-            logger.warning("项目英文参考语料检索失败，跳过: %s", exc)
+        except Exception:
+            logger.exception("项目参考语料检索失败，跳过")
             return ""
         return self.reference_corpus_svc.render(
             hits,
@@ -1045,21 +829,10 @@ class TranslationPipeline(TranslationWebSupport):
         top_k: int | None,
         source_lang: str | None,
         target_lang: str | None,
-    ) -> tuple[list[RAGSearchResult], RAGDiagnostics]:
-        """多库检索 + 合并诊断信息（供 web search 的「弱召回」判断使用）。
+    ) -> tuple[list[RAGSearchResult], RAGDiagnostics | None]:
+        """跨库合并参考，取最高 dense 分数并累加 sparse 命中数。
 
-        ``RAGService`` 只有单库版的 ``search_with_diagnostics``，所以多库时在这里
-        扇出并发调用，而不是给 RAGService 加新方法。合并规则：
-
-        - 参考段：各库结果按 score 降序合并后取 Top-K，与 ``search_collections``
-          的取法一致——开不开 web search 不该让参考段的来源和排序变样；
-        - ``dense_top1`` 取各库最大值：只要有一个库能高相似度召回，就不算弱召回；
-        - ``sparse_hits`` 取各库之和：任一库有 lexical 命中都算有召回。
-
-        两个诊断值都朝「算作有召回」的方向合并，因为 web search 的触发条件是
-        「术语 0 命中 + RAG 弱召回」：项目订阅了多个库时真正该问的是"勾选的库**都**
-        召回不到吗"，而不是"某一个库召回不到吗"——后者会在别的库明明有强命中时
-        白白触发一次外部搜索。单库时直接透传，与改造前逐字节一致。
+        部分库出错时保留可用译例，但没有足够信息判断所有库均为弱召回。
         """
         if not collections:
             # 一个库都没勾（rag_library_ids=[]）：没有 RAG 可诊断。诊断值留空会让
@@ -1091,7 +864,10 @@ class TranslationPipeline(TranslationWebSupport):
             return_exceptions=True,
         )
 
-        failures = [item for item in outcomes if isinstance(item, BaseException)]
+        for item in outcomes:
+            if isinstance(item, BaseException) and not isinstance(item, Exception):
+                raise item
+        failures = [item for item in outcomes if isinstance(item, Exception)]
         if len(failures) == len(outcomes):
             # 全部库都失败：把异常交回调用方，沿用既有的「RAG 失败降级为空参考」分支；
             # 部分失败则只记日志跳过，不让一个坏库把整次检索拖没。
@@ -1100,7 +876,7 @@ class TranslationPipeline(TranslationWebSupport):
         merged: list[RAGSearchResult] = []
         dense_top1: float | None = None
         sparse_hits = 0
-        for collection, outcome in zip(collections, outcomes):
+        for collection, outcome in zip(collections, outcomes, strict=True):
             if isinstance(outcome, BaseException):
                 logger.warning("多库诊断检索跳过 %s: %s", collection, outcome)
                 continue
@@ -1116,6 +892,8 @@ class TranslationPipeline(TranslationWebSupport):
 
         merged.sort(key=lambda item: item.score, reverse=True)
         k = self.rag_svc.top_k if top_k is None else top_k
+        if failures:
+            return merged[:k], None
         return merged[:k], RAGDiagnostics(dense_top1=dense_top1, sparse_hits=sparse_hits)
 
     async def _resolve_tm_exact_matches(
@@ -1174,58 +952,6 @@ class TranslationPipeline(TranslationWebSupport):
             merged.append(hit)
         return merged
 
-    async def _group_web_search_multi(
-        self,
-        cleaned: list[str],
-        *,
-        template_hint: str,
-        term_matches: list[TermEntry],
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_collections: tuple[str, ...],
-        enable_web_search: bool,
-        user_threshold: float | None,
-        enable_vision: bool = True,
-        web_search_prefix: str | None = None,
-        vision_system_prompt: str | None = None,
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-    ) -> tuple[list[WebSearchResult], bool]:
-        """整组 / 整段对话的 web search 兜底，诊断值取自**全部**勾选的库。
-
-        基类的 ``_group_web_search`` 只收单个 ``rag_collection``；把多库压成一个库
-        传进去，触发判断就只看得到第一个库——别的库有强召回时仍会误触发 web search，
-        和单句路径的口径不一致。所以这里复用同一套合并诊断，只借用基类的
-        ``_maybe_web_search`` 做实际的触发与搜索。
-        """
-        if not self._web_search_active(enable_web_search) or not enable_rag:
-            return [], False
-
-        representative_query = template_hint if template_hint else cleaned[0]
-        try:
-            _, diagnostics = await self._search_with_diagnostics_multi(
-                representative_query,
-                collections=rag_collections,
-                threshold=rag_threshold,
-                top_k=1,
-                source_lang=source_lang,
-                target_lang=target_lang,
-            )
-        except Exception as exc:
-            logger.warning("整组 RAG 诊断查询失败，跳过 web search: %s", exc)
-            return [], False
-
-        return await self._maybe_web_search(
-            representative_query,
-            term_matches=term_matches,
-            diag=diagnostics,
-            enable_web_search=enable_web_search,
-            user_threshold=user_threshold,
-            enable_vision=enable_vision,
-            web_search_prefix=web_search_prefix,
-            vision_system_prompt=vision_system_prompt,
-        )
-
     async def _classify_text(
         self,
         source: str,
@@ -1237,117 +963,127 @@ class TranslationPipeline(TranslationWebSupport):
 
         ``hint`` 传入时先尝试直接匹配为 ContentType，匹配成功则跳过 LLM 调用。
         """
-        if hint:
-            # 精确匹配
-            for ct in ContentType:
-                if ct.value == hint:
-                    return ct
-            # 宽松匹配（用户可能用了别名或大小写不一致）
-            hint_norm = hint.strip()
-            for ct in ContentType:
-                if ct != ContentType.UNKNOWN and ct.value in hint_norm:
-                    return ct
-
+        matched = resolve_content_type(hint)
+        if matched is not None:
+            return matched
         sg = style_guide_svc or self.style_guide_svc
         if not sg.loaded:
             return ContentType.UNKNOWN
         messages = sg.build_classification_messages(source)
         raw = await self.llm_svc.classify(messages)
-        if raw in {ct.value for ct in ContentType}:
-            return ContentType(raw)
-        # 宽松匹配：LLM 可能输出含有类型名的短语
-        for ct in ContentType:
-            if ct != ContentType.UNKNOWN and ct.value in raw:
-                return ct
-        logger.debug("分类结果不匹配已知类型，退化为 UNKNOWN chars=%d", len(raw))
-        return ContentType.UNKNOWN
+        return resolve_content_type(raw) or ContentType.UNKNOWN
 
-    def _collect_terms(
-        self,
-        sources: list[str],
-        *,
-        terminology_svc: TerminologyService | None = None,
-    ) -> list[TermEntry]:
-        """对一组句子取术语命中并集，按首次出现顺序去重。"""
-        seen: set[str] = set()
-        out: list[TermEntry] = []
-        terms = terminology_svc or self.terminology_svc
-        for s in sources:
-            for entry in terms.find_matches(s):
-                if entry.source in seen:
-                    continue
-                seen.add(entry.source)
-                out.append(entry)
-        return out
+    @staticmethod
+    def _collect_terms(row_terms: list[list[TermEntry]]) -> list[TermEntry]:
+        """Only collapse identical candidates repeated across source lines."""
+        unique = {}
+        for terms in row_terms:
+            for term in terms:
+                key = (term.source, term.target, term.category, term.notes, term.table)
+                unique.setdefault(key, term)
+        return list(unique.values())
 
     async def _collect_references(
         self,
         sources: list[str],
+        project: _ProjectContext,
+        term_matches: list[TermEntry],
         *,
+        representative: str,
+        enable_rag: bool,
         threshold: float | None,
         top_k: int | None,
-        collections: tuple[str, ...] = (),
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-    ) -> tuple[list[RAGSearchResult], str | None]:
-        """对一组句子并行做 RAG 检索，按 (source,target) 去重并按 score 降序保留。
+        enable_web_search: bool,
+        web_search_dense_threshold: float | None,
+        enable_vision: bool,
+    ) -> _References:
+        """每个不同的原句只查一次。代表句的诊断随检索返回，模板本身不作译例。"""
+        triggered = False if enable_web_search else None
+        if not enable_rag:
+            return _References([], [], triggered)
 
-        每句都在**全部**勾选的库上检索（``search_collections`` 自己负责合并排序），
-        单句检索异常不会拖垮整组，错误会被吞掉记日志。
-        """
-        try:
-            results = await asyncio.gather(
-                *(
-                    self.rag_svc.search_collections(
-                        s,
-                        collections,
-                        threshold=threshold,
-                        top_k=top_k,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                    )
-                    for s in sources
-                ),
-                return_exceptions=True,
+        queries = dict.fromkeys(sources)
+        diagnose = not term_matches and self._web_search_active(enable_web_search)
+
+        async def search(query: str) -> tuple[list[RAGSearchResult], RAGDiagnostics | None]:
+            if diagnose and query == representative:
+                return await self._search_with_diagnostics_multi(
+                    query,
+                    collections=project.rag_collections,
+                    threshold=threshold,
+                    top_k=top_k if query in queries else 1,
+                    source_lang=project.source_lang,
+                    target_lang=project.target_lang,
+                )
+            rows = await self.rag_svc.search_collections(
+                query,
+                project.rag_collections,
+                threshold=threshold,
+                top_k=top_k,
+                source_lang=project.source_lang,
+                target_lang=project.target_lang,
             )
-        except Exception as exc:
-            logger.warning("整组 RAG 检索整体失败: %s", exc)
-            return [], "参考资料读取失败，本次未使用资料参考"
+            return rows, None
 
-        seen: dict[tuple[str, str], RAGSearchResult] = {}
-        for r in results:
-            if isinstance(r, Exception):
-                logger.debug("整组 RAG 单句失败已忽略: %s", r)
+        searches = list(queries)
+        if diagnose and representative not in queries:
+            searches.append(representative)
+        outcomes = await asyncio.gather(*(search(q) for q in searches), return_exceptions=True)
+        by_query: dict[str, list[RAGSearchResult]] = {}
+        diag = None
+        for query, outcome in zip(searches, outcomes, strict=True):
+            if isinstance(outcome, Exception):
+                logger.warning("参考检索失败 chars=%d type=%s", len(query), type(outcome).__name__)
                 continue
-            for ref in r:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            rows, diagnostics = outcome
+            if diagnostics is not None:
+                diag = diagnostics
+            if query in queries:
+                by_query[query] = rows
+
+        warning = None
+        if not by_query:
+            warning = "参考资料读取失败，本次未使用资料参考"
+        elif len(by_query) < len(queries) or (diagnose and diag is None):
+            warning = "部分参考资料读取失败"
+
+        web_refs: list[WebSearchResult] = []
+        # 仅成功得到弱召回诊断才允许外搜。超时、异常和关闭检索都不能代替诊断。
+        if diag is not None:
+            web_refs, triggered = await self._maybe_web_search(
+                representative,
+                term_matches=term_matches,
+                diag=diag,
+                enable_web_search=enable_web_search,
+                user_threshold=web_search_dense_threshold,
+                enable_vision=enable_vision,
+                web_search_prefix=project.web_search_prefix,
+                vision_system_prompt=project.vision_system_prompt,
+            )
+        if len(sources) == 1:
+            return _References(by_query.get(sources[0], []), web_refs, triggered, warning)
+
+        # 按原句顺序合并，确保同分结果不受并发完成次序、是否启用诊断影响。
+        seen: dict[tuple[str, str], RAGSearchResult] = {}
+        for query in queries:
+            for ref in by_query.get(query, []):
                 key = (ref.source, ref.target)
                 prev = seen.get(key)
                 if prev is None or ref.score > prev.score:
                     seen[key] = ref
-
-        merged = sorted(seen.values(), key=lambda r: r.score, reverse=True)
-        per_query_k = top_k if top_k is not None else self.rag_svc.top_k
-        cap = max(per_query_k, per_query_k * 2)
-        warning = "部分参考资料读取失败" if any(isinstance(result, Exception) for result in results) else None
-        return merged[:cap], warning
+        merged = sorted(seen.values(), key=lambda ref: ref.score, reverse=True)
+        cap = 2 * (top_k if top_k is not None else self.rag_svc.top_k)
+        return _References(merged[:cap], web_refs, triggered, warning)
 
     async def _fallback_singles(
         self,
         sources: list[str],
         *,
         protected_tokens: list[list[str]] | None = None,
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_top_k: int | None,
         content_type: ContentType | None = None,
-        rag_collection: str | None = None,
-        enable_web_search: bool = False,
-        web_search_dense_threshold: float | None = None,
-        enable_vision: bool = True,
-        project_id: str | None = None,
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-        use_tm_exact_match: bool = False,
+        direct_results: list[TranslationResult | None] | None = None,
         speakers: list[str | None] | None = None,
         addressees: list[str | None] | None = None,
         dialog_id: str | None = None,
@@ -1355,26 +1091,23 @@ class TranslationPipeline(TranslationWebSupport):
         relationship_stages: list[str | None] | None = None,
         scene_tones: list[str | None] | None = None,
         context_notes: list[str | None] | None = None,
+        **options: Unpack[TranslationOptions],
     ) -> list[TranslationResult]:
         out: list[TranslationResult] = []
         token_lists = protected_tokens or [[] for _ in sources]
+        if direct_results is not None:
+            options["use_tm_exact_match"] = False
         for index, (src, tokens) in enumerate(zip(sources, token_lists, strict=True)):
+            direct = direct_results[index] if direct_results is not None else None
+            if direct is not None:
+                out.append(direct)
+                continue
             out.append(
                 await self.translate_single(
                     src,
                     protected_tokens=tokens,
-                    enable_rag=enable_rag,
-                    rag_threshold=rag_threshold,
-                    rag_top_k=rag_top_k,
                     content_type=content_type,
-                    rag_collection=rag_collection,
-                    enable_web_search=enable_web_search,
-                    web_search_dense_threshold=web_search_dense_threshold,
-                    enable_vision=enable_vision,
-                    project_id=project_id,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    use_tm_exact_match=use_tm_exact_match,
+                    **options,
                     speaker=speakers[index] if speakers else None,
                     addressee=addressees[index] if addressees else None,
                     dialog_id=dialog_id,
@@ -1399,4 +1132,4 @@ def _bounded_positive_int(value, *, default: int, maximum: int) -> int:
     return min(parsed, maximum) if parsed > 0 else default
 
 
-__all__ = ["TranslationPipeline"]
+__all__ = ["TranslationOptions", "TranslationPipeline"]

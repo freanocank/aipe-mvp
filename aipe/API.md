@@ -165,7 +165,8 @@ curl http://localhost:8000/api/v1/health
 | `protected_tokens` | `string[][]` | 否 | `null` | 按输入行提供必须保留的标记 |
 | `batch_size` | `integer` | 否 | `50` | 每批次并发处理句数，范围 `[1, 500]` |
 | `enable_rag` | `boolean` | 否 | `true` | 是否启用 RAG 检索增强 |
-| `rag_threshold` | `float` | 否 | `0.85` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
+| `enable_web_search` | `boolean` | 否 | `false` | 项目与服务允许时，仅在术语未命中且 RAG 诊断显示弱召回时外搜 |
+| `rag_threshold` | `float` | 否 | `RAG_THRESHOLD` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
 | `rag_top_k` | `integer` | 否 | `3` | RAG 返回最相似的前 K 条，范围 `[1, 10]` |
 | `rag_collection` | `string \| null` | 否 | `null` | 指定 Qdrant collection 名，`null` 使用配置默认值 |
 | `task_id` | `string \| null` | 否 | `null` | 自定义任务 ID，用于断点续传；不填则自动生成 16 位 hex |
@@ -179,6 +180,14 @@ curl http://localhost:8000/api/v1/health
 | `relationship_stages` | `(string \| null)[] \| null` | 否 | `null` | 每句人物关系阶段 |
 | `scene_tones` | `(string \| null)[] \| null` | 否 | `null` | 每句场景语气 |
 | `context_notes` | `(string \| null)[] \| null` | 否 | `null` | 每句人工上下文备注 |
+
+逐行参数与 `texts` 等长，长度不符返回 `422`。复用 `task_id` 时，输入、翻译参数和对话上下文需与原任务一致。发生冲突返回 `409` 并保留原进度。每个批次使用同一份术语快照。术语内容变化，或旧进度缺少本次需要的对话上下文或术语摘要时，请换用新的 `task_id`。
+
+续传会重试失败行，并复核标记为成功的行。显式提供的 `protected_tokens` 必须按原顺序和次数保留。整组或对话重试会带上同组上下文，保留已通过复核的译文。术语候选按各自分类、备注和来源展示，结果中的 `terminology_used` 只记录本行命中。对话按时间排序，遇到冲突的显式文本类型时分段，译文按原始输入顺序返回。
+
+JSON、文件翻译和手动检索的阈值省略时使用 `RAG_THRESHOLD`（默认 `0.85`），显式传入 `0` 有效。
+
+单句、模板组和对话共用外搜规则。关闭 RAG 或代表句诊断失败时跳过外搜。模型返回空译文或无效的 `translation` 字段时，单句标记失败，模板组逐句重试，对话中未锁定的行整段标记失败。翻译记忆已锁定的行保留原译文。
 
 **响应** `200 OK` → [BatchTranslateResponse](#batchtranslateresponse)
 
@@ -245,7 +254,8 @@ curl -X POST http://localhost:8000/api/v1/translate \
 | `file` | `file` | 是 | — | 待翻译文件，支持 `.txt/.csv/.xlsx/.xls/.json` |
 | `batch_size` | `integer` | 否 | `50` | 每批次处理句数，范围 `[1, 500]` |
 | `enable_rag` | `boolean` | 否 | `true` | 是否启用 RAG |
-| `rag_threshold` | `float` | 否 | `0.85` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
+| `enable_web_search` | `boolean` | 否 | `false` | 外搜条件同 JSON 翻译请求 |
+| `rag_threshold` | `float` | 否 | `RAG_THRESHOLD` | RAG 相似度阈值，范围 `[0.0, 1.0]` |
 | `rag_top_k` | `integer` | 否 | `3` | RAG Top-K，范围 `[1, 10]` |
 | `enable_cluster` | `boolean` | 否 | `true` | 是否启用结构聚类（整组翻译路径）；关闭后全部走单句路径 |
 | `dialog_mode` | `boolean` | 否 | `false` | 对话模式：按 `id` 聚合，按 `time` 排序，整段一次 LLM 调用；project workbook layout 声明固定对话段时自动启用 |
@@ -257,6 +267,7 @@ curl -X POST http://localhost:8000/api/v1/translate \
 
 **错误**：
 - `400` — 文件格式不支持、文件内容为空、`dialog_mode=true` 但文件无 `id` 列
+- `409` — 同一任务 ID 的输入或上下文与原任务冲突
 
 **示例**：
 
@@ -278,7 +289,7 @@ curl -X POST http://localhost:8000/api/v1/translate/file \
 
 ### GET /translate/task/{task_id} — 查询任务状态
 
-查询已提交任务的进度和结果（支持断点续传场景）。
+查询已提交任务的进度和结果。任务执行中仅返回已完成的行，按原输入顺序排列，重复行按原出现次数计入进度。
 
 **路径参数**：
 
@@ -504,7 +515,7 @@ curl -X POST http://localhost:8000/api/v1/rag/corpus/upload \
 | 字段 | 类型 | 必填 | 默认 | 描述 |
 |------|------|------|------|------|
 | `query` | `string` | 是 | — | 检索原文（中文） |
-| `threshold` | `float` | 否 | `0.85` | 相似度阈值，范围 `[0.0, 1.0]` |
+| `threshold` | `float` | 否 | `RAG_THRESHOLD` | 相似度阈值，范围 `[0.0, 1.0]` |
 | `top_k` | `integer` | 否 | `3` | 返回最相似前 K 条，范围 `[1, 10]` |
 | `collection` | `string \| null` | 否 | `null` | 仅旧版兼容；与 `scope` 互斥 |
 | `scope` | `global \| project \| special \| null` | 否 | `null` | 服务端检索库作用域 |
@@ -838,7 +849,7 @@ curl "http://localhost:8000/api/v1/style-guide?full=true"
 | `QDRANT_COLLECTION` | `yanyun_corpus` | 默认向量 collection 名称 |
 | `RAG_GLOBAL_COLLECTION` | — | `global` 作用域 collection；留空时拒绝该 scope |
 | `RAG_SPECIAL_COLLECTION` | — | `special` 作用域 collection；留空时拒绝该 scope |
-| `RAG_THRESHOLD` | `0.5` | 全局 RAG 相似度阈值（Dense 路召回阶段） |
+| `RAG_THRESHOLD` | `0.85` | 全局 RAG 相似度阈值（Dense 路召回阶段） |
 | `RAG_TOP_K` | `3` | 全局 RAG Top-K |
 | `RAG_DENSE_PREFETCH` | `20` | Dense 路送入 RRF 的候选数 |
 | `RAG_SPARSE_PREFETCH` | `20` | BM25 路送入 RRF 的候选数 |

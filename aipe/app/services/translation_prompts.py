@@ -130,8 +130,10 @@ def build_group_messages(
     system = _system_with_language_rules(style_guide_svc, base_system, content_type, target_lang)
     intro_lines = [
         f"以下 {len(sources)} 句源文本结构高度一致，请使用**完全一致的目标语句式**翻译。",
-        "仅替换变量部分；句式骨架（前后缀、连接词、标点风格、大小写）必须 1:1 对应，"
-        "确保整组译文模板严格统一。",
+        (
+            "仅替换变量部分；句式骨架（前后缀、连接词、标点风格、大小写）必须 1:1 对应，"
+            "确保整组译文模板严格统一。"
+        ),
     ]
     if template_hint:
         intro_lines.append(f"识别出的共有结构提示：`{template_hint}`")
@@ -375,7 +377,7 @@ def _messages(system: str, parts: list[str]) -> list[dict[str, str]]:
 
 
 _MULTI_CANDIDATE_NOTE = (
-    "（同一原文有多个候选译法，来自不同术语表；"
+    "（同一原文有多个候选译法，"
     "请按当前语境选最合适的一个，并在 reason 里说明取舍依据）"
 )
 
@@ -387,15 +389,13 @@ def _format_term_section(term_matches: list[TermEntry]) -> str:
 
     lines: list[str] = []
     for source, entries in grouped.items():
-        category = f"（{entries[0].category}）" if entries[0].category else ""
-        if len(entries) == 1:
-            lines.append(f'- 「{source}」{category} → "{entries[0].target}"')
-            continue
-        candidates = "; ".join(
-            f'"{entry.target}"' + (f'[{entry.table}]' if entry.table else "")
-            for entry in entries
-        )
-        lines.append(f"- 「{source}」{category} → {candidates} {_MULTI_CANDIDATE_NOTE}")
+        if len(entries) > 1:
+            lines.append(f"「{source}」{_MULTI_CANDIDATE_NOTE}")
+        for entry in entries:
+            category = f"（{entry.category}）" if entry.category else ""
+            table = f"[{entry.table}]" if entry.table else ""
+            notes = f" — {entry.notes}" if entry.notes else ""
+            lines.append(f'- 「{source}」{category} → "{entry.target}"{table}{notes}')
     return "\n".join(lines)
 
 

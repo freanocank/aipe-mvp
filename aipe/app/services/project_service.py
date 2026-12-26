@@ -8,6 +8,7 @@ import re
 import shutil
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -17,7 +18,11 @@ from typing import Any
 from app.config import get_settings
 from app.errors import StyleGuideError, TerminologyError
 from app.services.language_prompts import normalize_language_preferences
-from app.services.languages import LanguageContractError, normalize_language_code, normalize_target_languages
+from app.services.languages import (
+    LanguageContractError,
+    normalize_language_code,
+    normalize_target_languages,
+)
 from app.services.style_guide_service import StyleGuideService
 from app.services.terminology_service import TerminologyService
 from app.utils.file_parser import parse_style_guide_bytes, parse_terminology_file
@@ -907,11 +912,13 @@ class ProjectResourceManager:
 
         profile = self.profile(project_id)
         entries: list[dict[str, Any]] = []
+        aliases = {path: name for name, path in profile.terminology_tables}
         for path in _terminology_paths(profile):
-            if path == profile.terminology_path:
-                entries.extend(_load_multilingual_project_terminology(profile))
-            else:
-                entries.extend(_load_multilingual_entries(path, profile.target_langs))
+            rows = _load_multilingual_entries(path, profile)
+            if path in aliases:
+                for row in rows:
+                    row["table"] = aliases[path]
+            entries.extend(rows)
         return entries
 
     def set_linked_terminology(self, project_id: str, items: list[dict]) -> dict:
@@ -947,7 +954,7 @@ class ProjectResourceManager:
             {
                 "alias": alias,
                 "path": path.name,
-                "total": len(_load_multilingual_entries(path, profile.target_langs)),
+                "total": len(_load_multilingual_entries(path, profile)),
             }
             for alias, path in tables
         ]
@@ -958,10 +965,7 @@ class ProjectResourceManager:
         alias: str,
         entries: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """新增（或按别名覆盖）一张术语表，**不影响项目里其它表**。
-
-        这是"大库 + 本批次小库"并存的关键：原先第二次上传会原子替换掉第一张表。
-        """
+        """新增独立术语表，重名时追加编号。"""
 
         profile = self.profile(project_id)
         normalized_alias = " ".join(str(alias or "").split())
@@ -970,17 +974,13 @@ class ProjectResourceManager:
         if len(normalized_alias) > 100:
             raise ProjectProfileError("术语表名称最长 100 个字符")
         # Every upload is independent, including identical names and slug collisions.
-        existing = {item["alias"] for item in self.terminology_tables(project_id)}
-        base = normalized_alias
-        number = 2
-        while normalized_alias in existing:
-            normalized_alias = f"{base[:90]} ({number})"
-            number += 1
+        existing = {item["alias"].casefold() for item in self.terminology_tables(project_id)}
+        normalized_alias = _unique_table_alias(normalized_alias, existing)
         normalized = _normalize_multilingual_entries(entries, profile.target_langs, table=normalized_alias)
         path = profile.profile_dir / f"terminology.{uuid.uuid4().hex}.json"
         _persist_multilingual_project_terminology(path, normalized)
 
-        tables = [(name, item) for name, item in profile.terminology_tables if name != normalized_alias]
+        tables = list(profile.terminology_tables)
         tables.append((normalized_alias, path))
         _set_profile_terminology_tables(profile.profile_dir, tables)
         self._reload_profile(profile)
@@ -1051,26 +1051,41 @@ class ProjectResourceManager:
             target_lang or profile.target_lang,
             field_name="target_lang",
         )
-        current = {
-            item["source"].casefold(): {**item, "translations": dict(item["translations"])}
-            for item in self.multilingual_terminology(project_id)
-        }
-        for item in current.values():
-            item["translations"].pop(active_target, None)
-        for entry in entries:
-            source = str(entry.get("source") or "").strip()
-            target = str(entry.get("target") or "").strip()
-            if not source or not target:
-                continue
-            key = source.casefold()
-            item = current.setdefault(key, {"source": source, "translations": {}})
-            item["source"] = source
-            item["translations"][active_target] = target
-            if entry.get("category"):
-                item["category"] = entry["category"]
-            if entry.get("notes"):
-                item["notes"] = entry["notes"]
-        merged = [item for item in current.values() if item["translations"]]
+        if active_target not in profile.target_langs:
+            raise ProjectProfileError("target_lang 未包含在项目 target_langs 中")
+
+        # 双语上传只替换历史单表中的一个语言。具名表和关联库不属于此写入范围。
+        merged = []
+        if profile.terminology_path:
+            for row in _load_multilingual_entries(profile.terminology_path, profile):
+                translations = dict(row["translations"])
+                if active_target not in translations:
+                    merged.append(row)
+                else:
+                    del translations[active_target]
+                    if translations:
+                        merged.append({**row, "translations": translations})
+
+        # 只在原文、分类和备注一一对应时合回同一行，避免跨语种借用候选。
+        incoming = []
+        for row in entries:
+            source = str(row.get("source") or "").strip()
+            target = str(row.get("target") or "").strip()
+            if source and target:
+                incoming.append({**row, "source": source, "translations": {active_target: target}})
+
+        def identity(row):
+            return tuple(str(row.get(key) or "").strip() for key in ("source", "category", "notes", "table"))
+
+        old_counts = Counter(map(identity, merged))
+        new_counts = Counter(map(identity, incoming))
+        by_key = {identity(row): row for row in merged}
+        for row in incoming:
+            key = identity(row)
+            if old_counts[key] == new_counts[key] == 1:
+                by_key[key]["translations"].update(row["translations"])
+            else:
+                merged.append(row)
         self.replace_multilingual_terminology(project_id, merged)
         return self.terminology(project_id, target_lang=active_target)
 
@@ -1190,6 +1205,8 @@ def _load_project_terminology(path: Path) -> list[dict[str, Any]]:
             raise ProjectProfileError(f"术语 JSON 读取失败: {path}: {exc}") from exc
         if isinstance(obj, list):
             return [x for x in obj if isinstance(x, dict)]
+        if isinstance(obj, dict) and "source" in obj and ("target" in obj or "translations" in obj):
+            return [obj]
         if isinstance(obj, dict) and isinstance(obj.get("items"), list):
             return [x for x in obj["items"] if isinstance(x, dict)]
         raise ProjectProfileError(f"术语 JSON 必须是数组或包含 items 数组: {path}")
@@ -1200,32 +1217,15 @@ def _load_project_terminology(path: Path) -> list[dict[str, Any]]:
         raise ProjectProfileError(f"术语表加载失败: {path}: {exc}") from exc
 
 
-def _load_multilingual_project_terminology(profile: ProjectProfile) -> list[dict[str, Any]]:
-    path = profile.terminology_path
-    if path is None:
+def _load_multilingual_entries(path: Path, profile: ProjectProfile) -> list[dict[str, Any]]:
+    """统计、检索和更新共用读取规则。旧双语行仅属于项目主目标语言。"""
+    if not path.exists():
         return []
-    if path.suffix.lower() == ".json":
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectProfileError(f"术语 JSON 读取失败: {path}: {exc}") from exc
-        items = raw.get("items") if isinstance(raw, dict) else raw
-        if isinstance(items, list) and all(isinstance(item, dict) for item in items):
-            if any("translations" in item for item in items):
-                return _normalize_multilingual_entries(items, profile.target_langs)
-    legacy = _load_project_terminology(path)
-    return _normalize_multilingual_entries(
-        [
-            {
-                "source": item.get("source"),
-                "translations": {profile.target_lang: item.get("target")},
-                "category": item.get("category"),
-                "notes": item.get("notes"),
-            }
-            for item in legacy
-        ],
-        profile.target_langs,
-    )
+    entries = _load_project_terminology(path)
+    for entry in entries:
+        if "translations" not in entry and "target" in entry:
+            entry["translations"] = {profile.target_lang: entry["target"]}
+    return _normalize_multilingual_entries(entries, profile.target_langs)
 
 
 def _normalize_multilingual_entries(
@@ -1265,6 +1265,15 @@ def _normalize_multilingual_entries(
     return normalized
 
 
+def _unique_table_alias(base: str, existing: set[str]) -> str:
+    alias = base
+    number = 2
+    while alias.casefold() in existing:
+        alias = f"{base[:90]} ({number})"
+        number += 1
+    return alias
+
+
 def _parse_terminology_tables(
     profile_dir: Path,
     raw: Any,
@@ -1274,14 +1283,17 @@ def _parse_terminology_tables(
     if not isinstance(raw, list):
         return ()
     tables: list[tuple[str, Path]] = []
+    paths: set[Path] = set()
     seen: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
             continue
-        alias = str(item.get("alias") or "").strip()
+        alias = " ".join(str(item.get("alias") or "").split())
         path = _resolve_asset(profile_dir, item.get("path"))
-        if not alias or path is None or alias.casefold() in seen:
+        if not alias or path is None or path in paths:
             continue
+        paths.add(path)
+        alias = _unique_table_alias(alias, seen)
         seen.add(alias.casefold())
         tables.append((alias, path))
     return tuple(tables)
@@ -1325,27 +1337,6 @@ def _terminology_paths(profile: ProjectProfile) -> list[Path]:
     if linked.exists() and linked not in paths:
         paths.append(linked)
     return [path for path in paths if path.exists()]
-
-
-def _load_multilingual_entries(
-    path: Path,
-    target_langs: Sequence[str],
-) -> list[dict[str, Any]]:
-    """按路径读取一张表并规范化；缺表或坏表按空处理，不阻塞其它表。"""
-
-    if not path.exists():
-        return []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        items = raw.get("items") if isinstance(raw, dict) else raw
-    except (OSError, json.JSONDecodeError):
-        return []
-    if not isinstance(items, list):
-        return []
-    try:
-        return _normalize_multilingual_entries(items, target_langs)
-    except ProjectProfileError:
-        return []
 
 
 def _persist_multilingual_project_terminology(

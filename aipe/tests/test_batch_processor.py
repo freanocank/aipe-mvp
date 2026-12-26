@@ -722,3 +722,99 @@ def test_dialog_mode_resume_skips_completed_units(tmp_path):
     assert pipe2.calls == []
     assert resp.completed == 4
     assert [r.source for r in resp.results] == texts
+
+
+@pytest.mark.asyncio
+async def test_progress_expands_only_completed_unique_positions(tmp_path):
+    from app.utils.progress_tracker import ProgressTracker
+
+    tracker = ProgressTracker("out_of_order", tmp_path)
+    await tracker.init(
+        total=5,
+        batch_size=1,
+        total_batches=3,
+        sources=["a", "b", "c"],
+        units=[[0], [1], [2]],
+        orig_to_unique=[0, 0, 1, 2, 2],
+    )
+    await tracker.save_batch(2, [{"source": "c", "translation": "C", "status": "success"}])
+    await tracker.save_batch(1, [{"source": "b", "translation": "B", "status": "success"}])
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path))
+    status = proc.get_task_status("out_of_order")
+    assert [r.source for r in status.results] == ["b", "c", "c"]
+    assert (status.status, status.completed, status.progress_pct) == ("running", 3, 60.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field",
+    [
+        "dialog_ids",
+        "speakers",
+        "addressees",
+        "scene_ids",
+        "relationship_stages",
+        "scene_tones",
+        "context_notes",
+        "times",
+    ],
+)
+async def test_resume_rejects_changed_dialog_context_even_with_same_order(tmp_path, field):
+    pipe = FakePipelineWithDialog()
+    proc = BatchProcessor(pipe, _settings(tmp_path))
+    options = {"dialog_mode": True, "dialog_ids": ["d", "d"]}
+    await proc.process(["a", "b"], "dialog", **options)
+    options[field] = [1.0, 2.0] if field == "times" else ["new", "new"]
+    with pytest.raises(ValueError, match=field):
+        await proc.process(["a", "b"], "dialog", **options)
+    assert len(pipe.dialog_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_conflicting_type_hints_cannot_share_a_template(tmp_path):
+    from tests.pipeline_fakes import make_pipeline
+
+    pipe, _, _, llm = make_pipeline(llm_response_fn=lambda _: "OK")
+    proc = BatchProcessor(pipe, _settings(tmp_path))
+    result = await proc.process(
+        ["打开地图", "打开地图"],
+        "typed",
+        content_types=["UI文本", "主线任务描述"],
+    )
+    assert [row.content_type for row in result.results] == ["UI文本", "任务描述"]
+    assert len(llm.calls) == 2
+    assert not llm.classify_calls
+
+
+@pytest.mark.asyncio
+async def test_incomplete_saved_unit_is_retranslated(tmp_path):
+    from app.utils.progress_tracker import ProgressTracker
+
+    pipe = FakePipeline()
+    proc = BatchProcessor(pipe, _settings(tmp_path))
+    await proc.process(["a", "b", "c"], "repair", enable_cluster=False)
+    tracker = ProgressTracker("repair", tmp_path)
+    await tracker.save_batch(0, [{"source": "a", "translation": "A", "status": "success"}])
+    pipe.calls.clear()
+    result = await proc.process(["a", "b", "c"], "repair", enable_cluster=False)
+    assert pipe.calls == ["a", "b"]
+    assert [r.source for r in result.results] == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_resume_checks_saved_sources_when_metadata_is_missing(tmp_path):
+    from app.utils.progress_tracker import ProgressTracker
+
+    tracker = ProgressTracker("legacy", tmp_path)
+    await tracker.init(total=2, batch_size=2, total_batches=1)
+    await tracker.save_batch(
+        0,
+        [
+            {"source": "a", "translation": "A", "status": "success"},
+            {"source": "b", "translation": "B", "status": "success"},
+        ],
+    )
+    proc = BatchProcessor(FakePipeline(), _settings(tmp_path))
+    with pytest.raises(ValueError, match="sources"):
+        await proc.process(["a", "c"], "legacy", enable_cluster=False)
+    assert [r.source for r in proc.get_task_status("legacy").results] == ["a", "b"]

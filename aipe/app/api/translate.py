@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import uuid
+from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -92,8 +93,8 @@ def _translation_languages(
 @router.post("", response_model=BatchTranslateResponse, summary="单句/批量翻译")
 async def translate(
     request: TranslateRequest,
-    processor: BatchProcessor = Depends(get_batch_processor),
-    resources: ProjectResourceManager = Depends(get_project_resource_manager),
+    processor: Annotated[BatchProcessor, Depends(get_batch_processor)],
+    resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
 ) -> BatchTranslateResponse:
     if not request.texts:
         raise HTTPException(status_code=400, detail="texts 不能为空")
@@ -102,8 +103,14 @@ async def translate(
             status_code=413,
             detail=f"单次请求超过上限 {_MAX_TEXTS_PER_REQUEST} 句，请改用 /translate/file",
         )
-    if request.protected_tokens is not None and len(request.protected_tokens) != len(request.texts):
-        raise HTTPException(status_code=422, detail="protected_tokens 长度必须与 texts 一致")
+    # 与既有 protected_tokens 错误保持一致，只返回字段名，避免回显整批待译原文。
+    for field in (
+        "protected_tokens", "content_types", "dialog_ids", "speakers", "times",
+        "addressees", "scene_ids", "relationship_stages", "scene_tones", "context_notes",
+    ):
+        values = getattr(request, field)
+        if values is not None and len(values) != len(request.texts):
+            raise HTTPException(status_code=422, detail=f"{field} 长度必须与 texts 一致")
     source_lang, target_lang = _translation_languages(
         project_id=request.project_id or processor.settings.default_project,
         source_lang=request.source_lang if "source_lang" in request.model_fields_set else None,
@@ -133,7 +140,10 @@ async def translate(
         source_lang=source_lang,
         target_lang=target_lang,
         enable_rag=request.enable_rag,
-        rag_threshold=request.rag_threshold,
+        rag_threshold=(
+            request.rag_threshold if "rag_threshold" in request.model_fields_set
+            else processor.settings.rag_threshold
+        ),
         rag_top_k=request.rag_top_k,
         rag_collection=request.rag_collection,
         batch_size=request.batch_size,
@@ -160,12 +170,14 @@ async def translate(
     summary="文件上传翻译 (.txt/.csv/.xlsx/.json)",
 )
 async def translate_file(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
+    processor: Annotated[BatchProcessor, Depends(get_batch_processor)],
+    resources: Annotated[ProjectResourceManager, Depends(get_project_resource_manager)],
     source_lang: str | None = Form(None, description="源语言代码"),
     target_lang: str | None = Form(None, description="目标语言代码"),
     batch_size: int = Form(50, ge=1, le=500),
     enable_rag: bool = Form(True),
-    rag_threshold: float = Form(0.85, ge=0.0, le=1.0),
+    rag_threshold: float | None = Form(None, ge=0.0, le=1.0),
     rag_top_k: int = Form(3, ge=1, le=10),
     enable_cluster: bool = Form(True, description="是否启用结构聚类 + 整组翻译路径；关闭后所有句子走单句路径"),
     dialog_mode: bool = Form(
@@ -201,8 +213,6 @@ async def translate_file(
         description="是否直接采用 TM 精确源文匹配结果；命中则跳过 LLM 翻译，未命中照常翻译",
     ),
     task_id: str | None = Form(None),
-    processor: BatchProcessor = Depends(get_batch_processor),
-    resources: ProjectResourceManager = Depends(get_project_resource_manager),
 ) -> BatchTranslateResponse:
     filename = file.filename or "uploaded.txt"
     try:
@@ -286,7 +296,7 @@ async def translate_file(
         source_lang=source_lang,
         target_lang=target_lang,
         enable_rag=enable_rag,
-        rag_threshold=rag_threshold,
+        rag_threshold=processor.settings.rag_threshold if rag_threshold is None else rag_threshold,
         rag_top_k=rag_top_k,
         rag_collection=rag_collection,
         batch_size=batch_size,
@@ -315,7 +325,7 @@ async def translate_file(
 )
 async def get_task(
     task_id: str,
-    processor: BatchProcessor = Depends(get_batch_processor),
+    processor: Annotated[BatchProcessor, Depends(get_batch_processor)],
 ) -> BatchTranslateResponse:
     resp = processor.get_task_status(task_id)
     if resp is None:
@@ -329,7 +339,7 @@ async def get_task(
 )
 async def export_task_csv(
     task_id: str,
-    processor: BatchProcessor = Depends(get_batch_processor),
+    processor: Annotated[BatchProcessor, Depends(get_batch_processor)],
 ) -> StreamingResponse:
     resp = processor.get_task_status(task_id)
     if resp is None:

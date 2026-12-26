@@ -24,17 +24,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 logger = logging.getLogger(__name__)
+
+
+class ProgressConflictError(ValueError):
+    """同名任务已存在，但输入或翻译上下文与本次请求不符。"""
 
 
 class ProgressTracker:
     """单个 task 的进度文件读写。线程内单实例，进程内同名 task 共享 ``asyncio.Lock``。"""
 
-    _locks: dict[str, asyncio.Lock] = {}
+    _locks: ClassVar[dict[str, asyncio.Lock]] = {}
 
     def __init__(self, task_id: str, progress_dir: str | Path):
         self.task_id = task_id
@@ -81,55 +85,31 @@ class ProgressTracker:
 
         ``orig_to_unique`` 是"原始索引 → unique 索引"的映射，用于去重后的 fan-out。
         """
-        requested_context = _normalize_context(context)
+        requested = {
+            "total": total,
+            "batch_size": batch_size,
+            "total_batches": total_batches,
+            "sources": sources or [],
+            "content_types": content_types or [],
+            "units": units or [],
+            "orig_to_unique": orig_to_unique or [],
+            "context": _normalize_context(context),
+        }
         async with self._lock:
             if self.file_path.exists():
                 state = self.load()
-                # 如果总句数变了（输入不一致）→ 警告但不覆盖，让上层决定。
-                if state.get("total") != total:
-                    logger.warning(
-                        "断点续传：任务 %s 现有 total=%s，新输入 total=%s（保留已有进度）",
-                        self.task_id,
-                        state.get("total"),
-                        total,
-                    )
-                mismatches = _state_mismatches(
-                    state,
-                    {
-                        "total": total,
-                        "batch_size": batch_size,
-                        "total_batches": total_batches,
-                        "sources": sources or [],
-                        "content_types": content_types or [],
-                        "units": units or [],
-                        "orig_to_unique": orig_to_unique or [],
-                        "context": requested_context,
-                    },
-                )
+                mismatches = _state_mismatches(state, requested)
                 if mismatches:
                     joined = ", ".join(mismatches)
-                    raise ValueError(
-                        f"断点续传任务 {self.task_id} 的输入/上下文不一致: {joined}; "
-                        "请使用新的 task_id 或清理旧 progress 文件"
+                    raise ProgressConflictError(
+                        f"断点续传任务 {self.task_id} 的输入/上下文不一致（{joined}），"
+                        "请使用新的 task_id"
                     )
                 return state
 
             state = self._empty_state()
-            state.update(
-                {
-                    "task_id": self.task_id,
-                    "total": total,
-                    "batch_size": batch_size,
-                    "total_batches": total_batches,
-                    "sources": sources or [],
-                    "content_types": content_types or [],
-                    "units": units or [],
-                    "orig_to_unique": orig_to_unique or [],
-                    "context": requested_context,
-                    "created_at": _now_iso(),
-                    "last_updated": _now_iso(),
-                }
-            )
+            now = _now_iso()
+            state.update(requested, task_id=self.task_id, created_at=now, last_updated=now)
             self.progress_dir.mkdir(parents=True, exist_ok=True)
             self._atomic_write(state)
             return state
@@ -153,7 +133,7 @@ class ProgressTracker:
         st = state if state is not None else self.load()
         rb = st.get("results_by_batch") or {}
         out: list[dict] = []
-        for i in sorted(int(k) for k in rb.keys()):
+        for i in sorted(int(k) for k in rb):
             out.extend(rb[str(i)])
         return out
 
@@ -193,10 +173,31 @@ def _state_mismatches(state: dict[str, Any], requested: dict[str, Any]) -> list[
     if state.get("total") != requested["total"]:
         mismatches.append("total")
 
-    for key in ("batch_size", "total_batches", "sources", "content_types", "units", "orig_to_unique"):
+    for key in (
+        "batch_size",
+        "total_batches",
+        "sources",
+        "content_types",
+        "units",
+        "orig_to_unique",
+    ):
         existing = state.get(key)
         if existing and existing != requested[key]:
             mismatches.append(key)
+
+    # 旧文件没有 sources 时，至少核对已完成行，防止同长度的另一批输入复用旧译文。
+    if not state.get("sources") and requested["sources"]:
+        saved = state.get("results_by_batch") or {}
+        for i, indices in enumerate(requested["units"]):
+            rows = saved.get(str(i)) or []
+            if len(rows) != len(indices):
+                continue
+            if any(
+                row.get("source", "").strip() != requested["sources"][index].strip()
+                for row, index in zip(rows, indices, strict=True)
+            ):
+                mismatches.append("sources")
+                break
 
     existing_context_raw = state.get("context") or {}
     requested_context_raw = requested.get("context") or {}
@@ -204,7 +205,14 @@ def _state_mismatches(state: dict[str, Any], requested: dict[str, Any]) -> list[
         if not existing_context_raw and requested_context_raw:
             legacy_context = _context_with_compat_defaults(existing_context_raw)
             requested_context = _context_with_compat_defaults(requested_context_raw)
-            for key in ("use_tm_exact_match", "source_lang", "target_lang", "protected_tokens"):
+            for key in (
+                "use_tm_exact_match",
+                "source_lang",
+                "target_lang",
+                "protected_tokens",
+                "dialog_mode",
+                "glossary_digest",
+            ):
                 if legacy_context[key] != requested_context[key]:
                     mismatches.append(f"context.{key}")
             return mismatches
@@ -212,12 +220,18 @@ def _state_mismatches(state: dict[str, Any], requested: dict[str, Any]) -> list[
         requested_context = _context_with_compat_defaults(requested_context_raw)
         if existing_context != requested_context:
             changed = sorted(set(existing_context) | set(requested_context))
-            mismatches.extend(f"context.{key}" for key in changed if existing_context.get(key) != requested_context.get(key))
+            mismatches.extend(
+                f"context.{key}"
+                for key in changed
+                if existing_context.get(key) != requested_context.get(key)
+            )
     return mismatches
 
 
 def _context_with_compat_defaults(context: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(context)
+    normalized.setdefault("glossary_digest", None)
+    normalized.setdefault("dialog_mode", False)
     normalized.setdefault("use_tm_exact_match", False)
     if not any(normalized.get("protected_tokens") or []):
         normalized["protected_tokens"] = []
@@ -227,7 +241,7 @@ def _context_with_compat_defaults(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-__all__ = ["ProgressTracker"]
+__all__ = ["ProgressConflictError", "ProgressTracker"]

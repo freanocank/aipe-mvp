@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.config import DEFAULT_RAG_THRESHOLD
 from app.services.languages import (
     normalize_language_code,
     resolve_optional_language_pair,
@@ -15,7 +16,7 @@ class TranslateRequest(BaseModel):
     target_lang: str = Field("en", description="目标语言")
     batch_size: int = Field(50, ge=1, le=500, description="每批次处理句数")
     enable_rag: bool = Field(True, description="是否启用 RAG")
-    rag_threshold: float = Field(0.85, ge=0.0, le=1.0, description="RAG 相似度阈值")
+    rag_threshold: float = Field(DEFAULT_RAG_THRESHOLD, ge=0.0, le=1.0, description="RAG 相似度阈值")
     rag_top_k: int = Field(3, ge=1, le=10, description="RAG 返回 Top-K")
     rag_collection: str | None = Field(None, description="指定 RAG 检索的 Qdrant collection 名，不填则用默认值")
     project_id: str | None = Field(None, description="项目档案 ID，如 wwm/zh-en；不填使用默认项目或旧全局状态")

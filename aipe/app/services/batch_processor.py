@@ -2,7 +2,7 @@
 
 设计要点：
 - **结构聚类**：先把"句式高度相似"的句子聚成模板组，整组一次 LLM 调用走 ``translate_group``，
-  强制使用同一英文句式（一致性优于逐句翻译）。
+  强制使用同一目标语句式（一致性优于逐句翻译）。
 - **工作单元**：每个模板组 = 一个 unit（一次 LLM 调用）；其余单句按 ``batch_size`` 切片，
   每片 = 一个 unit（串行调用 ``translate_single``）。
 - **并发**：不同 unit 通过 ``asyncio.Semaphore(max_concurrent)`` 并发，每完成一个 unit 落盘。
@@ -16,23 +16,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Unpack
 
 from app.config import Settings
 from app.schemas.translate import BatchTranslateResponse, TranslationResult
-from app.services.translation_pipeline import TranslationPipeline
+from app.services.style_guide_service import ContentType, resolve_content_type
+from app.services.translation_output import valid_translation
+from app.services.translation_pipeline import TranslationOptions, TranslationPipeline
 from app.utils.cluster import cluster_by_structure
 from app.utils.progress_tracker import ProgressTracker
 
 logger = logging.getLogger(__name__)
-
-
-# 单句翻译可选 hook 类型（测试可以注入伪 pipeline）。
-TranslateFn = Callable[[str], Awaitable[TranslationResult]]
 
 
 UnitKind = Literal["group", "single", "dialog"]
@@ -58,6 +57,28 @@ class WorkUnit:
     relationship_stages: list[str | None] | None = None
     scene_tones: list[str | None] | None = None
     context_notes: list[str | None] | None = None
+
+    def context_fields(self) -> dict[str, list[str | None]]:
+        fields = {
+            "addressees": self.addressees,
+            "scene_ids": self.scene_ids,
+            "relationship_stages": self.relationship_stages,
+            "scene_tones": self.scene_tones,
+            "context_notes": self.context_notes,
+        }
+        return {
+            name: values
+            for name, values in fields.items()
+            if values and any(value is not None for value in values)
+        }
+
+
+class _DialogOptions(TranslationOptions, total=False):
+    addressees: list[str | None]
+    scene_ids: list[str | None]
+    relationship_stages: list[str | None]
+    scene_tones: list[str | None]
+    context_notes: list[str | None]
 
 
 class BatchProcessor:
@@ -118,40 +139,34 @@ class BatchProcessor:
         effective_project_id = project_id or self.settings.default_project
         effective_cluster: bool | None = None
         total_orig = len(texts)
-        cts = content_types or [None] * total_orig
-        protected = protected_tokens or [[] for _ in range(total_orig)]
+        cts = content_types if content_types is not None else [None] * total_orig
+        protected = protected_tokens if protected_tokens is not None else [[] for _ in texts]
         if len(cts) != total_orig:
-            raise ValueError(
-                f"content_types 长度({len(cts)}) 与 texts 长度({total_orig}) 不一致"
-            )
+            raise ValueError(f"content_types 长度({len(cts)}) 与 texts 长度({total_orig}) 不一致")
         if len(protected) != total_orig:
             raise ValueError(
                 f"protected_tokens 长度({len(protected)}) 与 texts 长度({total_orig}) 不一致"
             )
 
+        dialog_context = {}
         if dialog_mode:
-            d_ids = dialog_ids or [None] * total_orig
-            d_speakers = speakers or [None] * total_orig
-            d_times = times or [None] * total_orig
-            d_addressees = addressees or [None] * total_orig
-            d_scene_ids = scene_ids or [None] * total_orig
-            d_relationship_stages = relationship_stages or [None] * total_orig
-            d_scene_tones = scene_tones or [None] * total_orig
-            d_context_notes = context_notes or [None] * total_orig
             parallel_fields = {
-                "dialog_ids": d_ids,
-                "speakers": d_speakers,
-                "times": d_times,
-                "addressees": d_addressees,
-                "scene_ids": d_scene_ids,
-                "relationship_stages": d_relationship_stages,
-                "scene_tones": d_scene_tones,
-                "context_notes": d_context_notes,
+                "dialog_ids": dialog_ids,
+                "speakers": speakers,
+                "times": times,
+                "addressees": addressees,
+                "scene_ids": scene_ids,
+                "relationship_stages": relationship_stages,
+                "scene_tones": scene_tones,
+                "context_notes": context_notes,
             }
-            if any(len(values) != total_orig for values in parallel_fields.values()):
-                raise ValueError(
-                    "dialog_mode 下所有对话上下文字段长度必须与 texts 一致"
-                )
+            for field, values in parallel_fields.items():
+                if values is not None and len(values) != total_orig:
+                    raise ValueError(f"{field} 长度必须与 texts 一致")
+                if values is not None and any(value is not None for value in values):
+                    # 仅用于比对，不把人工备注和说话人等全文重复写入进度文件。
+                    payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+                    dialog_context[field] = hashlib.sha256(payload.encode()).hexdigest()
 
             # 对话模式跳过去重：dialog 上下文影响译法，强制 1:1 映射
             unique_texts = list(texts)
@@ -159,19 +174,20 @@ class BatchProcessor:
             unique_protected = [list(tokens) for tokens in protected]
             orig_to_unique = list(range(total_orig))
 
+            resolved_types = [resolve_content_type(hint) for hint in unique_types]
             units = self._build_dialog_units(
                 unique_texts,
-                d_ids,
-                d_speakers,
-                d_times,
-                d_addressees,
-                d_scene_ids,
-                d_relationship_stages,
-                d_scene_tones,
-                d_context_notes,
+                dialog_ids or [None] * total_orig,
+                speakers or [None] * total_orig,
+                times or [None] * total_orig,
+                addressees or [None] * total_orig,
+                scene_ids or [None] * total_orig,
+                relationship_stages or [None] * total_orig,
+                scene_tones or [None] * total_orig,
+                context_notes or [None] * total_orig,
                 batch_size=bs,
+                content_types=resolved_types,
             )
-            total_unique = len(unique_texts)
             n_dialog = sum(1 for u in units if u.kind == "dialog")
             covered = sum(len(u.indices) for u in units if u.kind == "dialog")
             logger.info(
@@ -212,12 +228,36 @@ class BatchProcessor:
                     saved / total_orig * 100,
                 )
 
-            # 2. 对 unique_texts 做结构聚类、构建调度单元
-            effective_cluster = enable_cluster if enable_cluster is not None else self.settings.cluster_enabled
-            units = self._build_units(unique_texts, bs, enable_cluster=effective_cluster)
+        if not dialog_mode:
+            resolved_types = [resolve_content_type(hint) for hint in unique_types]
+            effective_cluster = (
+                enable_cluster if enable_cluster is not None else self.settings.cluster_enabled
+            )
+            units = self._build_units(
+                unique_texts, bs, enable_cluster=effective_cluster, content_types=resolved_types
+            )
 
         total_units = len(units)
+        options = TranslationOptions(
+            project_id=effective_project_id,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            rag_collection=rag_collection,
+            enable_rag=enable_rag,
+            rag_threshold=rag_threshold,
+            rag_top_k=rag_top_k,
+            enable_web_search=enable_web_search,
+            web_search_dense_threshold=web_search_dense_threshold,
+            enable_vision=enable_vision,
+            use_tm_exact_match=use_tm_exact_match,
+        )
 
+        # Validate the same snapshot that will be used by the workers.
+        worker = self
+        glossary_digest = None
+        if isinstance(self.pipeline, TranslationPipeline):
+            worker = BatchProcessor(self.pipeline.for_batch(options), self.settings)
+            glossary_digest = worker.pipeline.glossary_digest
         tracker = ProgressTracker(task_id, self.progress_dir)
         state = await tracker.init(
             total=total_orig,
@@ -228,23 +268,34 @@ class BatchProcessor:
             units=[list(u.indices) for u in units],
             orig_to_unique=orig_to_unique,
             context={
-                "project_id": effective_project_id,
-                "source_lang": source_lang,
-                "target_lang": target_lang,
-                "rag_collection": rag_collection,
-                "enable_rag": bool(enable_rag),
-                "rag_threshold": rag_threshold,
-                "rag_top_k": rag_top_k,
-                "enable_web_search": bool(enable_web_search),
-                "web_search_dense_threshold": web_search_dense_threshold,
-                "enable_vision": bool(enable_vision),
-                "use_tm_exact_match": bool(use_tm_exact_match),
+                **options,
+                **dialog_context,
+                "glossary_digest": glossary_digest,
                 "protected_tokens": unique_protected,
                 "dialog_mode": bool(dialog_mode),
                 "enable_cluster": effective_cluster,
             },
         )
-        completed = set(state.get("completed_indices", []))
+        # 缺行的批次重跑，失败的批次只替换失败行。
+        saved = state["results_by_batch"]
+        # 旧版本有些空译文和丢标签的结果也标为成功。复用前按当前规则复核。
+        for idx, unit in enumerate(units):
+            previous = saved.get(str(idx)) or []
+            if len(previous) != len(unit.indices):
+                continue
+            for row, index in zip(previous, unit.indices, strict=True):
+                if row.get("status") == "success" and (
+                    (row.get("source") or "").strip() != unique_texts[index].strip()
+                    or not valid_translation(row.get("translation"), unique_protected[index])
+                ):
+                    row["status"] = "error"
+        completed = {
+            i
+            for i in state["completed_indices"]
+            if 0 <= i < total_units
+            and len(saved.get(str(i)) or []) == len(units[i].indices)
+            and all(row.get("status") == "success" for row in saved[str(i)])
+        }
         if completed:
             logger.info(
                 "task=%s 断点续传：已完成 %d / %d units", task_id, len(completed), total_units
@@ -257,78 +308,42 @@ class BatchProcessor:
                 t0 = time.monotonic()
                 sources = [unique_texts[i] for i in unit.indices]
                 unit_tokens = [unique_protected[i] for i in unit.indices]
-                # 整组取第一个非空 content_type；单句则逐句传入
-                unit_cts = [unique_types[i] for i in unit.indices]
+                unit_cts = [resolved_types[i] for i in unit.indices]
+                hint = next((ct for ct in unit_cts if ct is not None), None)
+                previous = saved.get(str(idx)) or []
+                if len(previous) != len(sources):
+                    previous = []
                 if unit.kind == "group":
-                    group_ct = next((ct for ct in unit_cts if ct), None)
-                    results = await self._run_group(
-                        sources,
-                        protected_tokens=unit_tokens,
-                        enable_rag=enable_rag,
-                        rag_threshold=rag_threshold,
-                        rag_top_k=rag_top_k,
-                        rag_collection=rag_collection,
-                        content_type_hint=group_ct,
-                        enable_web_search=enable_web_search,
-                        web_search_dense_threshold=web_search_dense_threshold,
-                        enable_vision=enable_vision,
-                        project_id=effective_project_id,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        use_tm_exact_match=use_tm_exact_match,
+                    results = await worker._run_group(
+                        sources, protected_tokens=unit_tokens, content_type=hint, **options
                     )
                 elif unit.kind == "dialog":
-                    dialog_ct = next((ct for ct in unit_cts if ct), None)
-                    results = await self._run_dialog(
+                    results = await worker._run_dialog(
                         sources,
                         protected_tokens=unit_tokens,
                         speakers=unit.speakers or [None] * len(sources),
                         times=unit.times,
                         dialog_id=unit.dialog_id,
-                        addressees=unit.addressees,
-                        scene_ids=unit.scene_ids,
-                        relationship_stages=unit.relationship_stages,
-                        scene_tones=unit.scene_tones,
-                        context_notes=unit.context_notes,
-                        enable_rag=enable_rag,
-                        rag_threshold=rag_threshold,
-                        rag_top_k=rag_top_k,
-                        rag_collection=rag_collection,
-                        content_type_hint=dialog_ct,
-                        enable_web_search=enable_web_search,
-                        web_search_dense_threshold=web_search_dense_threshold,
-                        enable_vision=enable_vision,
-                        project_id=effective_project_id,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        use_tm_exact_match=use_tm_exact_match,
+                        content_type=hint,
+                        **unit.context_fields(),
+                        **options,
                     )
                 else:
-                    results = await self._run_singles(
+                    results = await worker._run_singles(
                         sources,
                         protected_tokens=unit_tokens,
-                        enable_rag=enable_rag,
-                        rag_threshold=rag_threshold,
-                        rag_top_k=rag_top_k,
-                        rag_collection=rag_collection,
                         content_types=unit_cts,
-                        enable_web_search=enable_web_search,
-                        web_search_dense_threshold=web_search_dense_threshold,
-                        enable_vision=enable_vision,
-                        project_id=effective_project_id,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        use_tm_exact_match=use_tm_exact_match,
+                        previous=previous,
                         speakers=unit.speakers,
-                        addressees=unit.addressees,
-                        scene_ids=unit.scene_ids,
-                        relationship_stages=unit.relationship_stages,
-                        scene_tones=unit.scene_tones,
-                        context_notes=unit.context_notes,
+                        **unit.context_fields(),
+                        **options,
                     )
-                await tracker.save_batch(
-                    idx, [r.model_dump(mode="json") for r in results]
-                )
+                # Group/dialog prompts need all rows for context. Preserve earlier successes.
+                rows = [r.model_dump(mode="json") for r in results]
+                for pos, old in enumerate(previous):
+                    if old.get("status") == "success":
+                        rows[pos] = old
+                await tracker.save_batch(idx, rows)
                 logger.info(
                     "task=%s unit %d/%d (%s, n=%d) 完成 %.2fs",
                     task_id,
@@ -341,20 +356,13 @@ class BatchProcessor:
                 if self.batch_sleep > 0:
                     await asyncio.sleep(self.batch_sleep)
 
-        coros = [
-            _run_one_unit(i, u) for i, u in enumerate(units) if i not in completed
-        ]
+        coros = [_run_one_unit(i, u) for i, u in enumerate(units) if i not in completed]
         if coros:
             await asyncio.gather(*coros)
 
-        # 3. 收集 unique 结果并按 unique 索引重排
-        final_state = tracker.load()
-        results_by_batch = final_state.get("results_by_batch") or {}
-        ordered_unique_dicts = self._restore_order(units, results_by_batch, total_unique)
-
-        # 4. fan-out：复制到原始索引位置
-        ordered_dicts = [ordered_unique_dicts[orig_to_unique[i]] for i in range(total_orig)]
-
+        ordered_dicts = self._restore_order(
+            [u.indices for u in units], tracker.load()["results_by_batch"], orig_to_unique
+        )
         results = [TranslationResult(**d) for d in ordered_dicts]
         completed_count = len(results)
         progress_pct = (completed_count / total_orig * 100.0) if total_orig else 100.0
@@ -376,7 +384,14 @@ class BatchProcessor:
 
     # ---------- 单元构建 ----------
 
-    def _build_units(self, texts: list[str], batch_size: int, *, enable_cluster: bool = True) -> list[WorkUnit]:
+    def _build_units(
+        self,
+        texts: list[str],
+        batch_size: int,
+        *,
+        enable_cluster: bool = True,
+        content_types: list[ContentType | None] | None = None,
+    ) -> list[WorkUnit]:
         """对输入做结构聚类，构造调度单元列表。
 
         - 关闭聚类时退化为旧行为：按 ``batch_size`` 顺序切片，每片一个 single unit
@@ -400,21 +415,26 @@ class BatchProcessor:
             max_group_size=self.settings.cluster_max_group_size,
         )
 
-        units: list[WorkUnit] = [
-            WorkUnit(kind="group", indices=list(grp)) for grp in res.groups
-        ]
-        for start in range(0, len(res.singletons), batch_size):
-            chunk = res.singletons[start : start + batch_size]
-            units.append(WorkUnit(kind="single", indices=chunk))
+        units: list[WorkUnit] = []
+        singles = list(res.singletons)
+        for group in res.groups:
+            # 一个模板只能使用一份风格指南。未标注行仍可沿用组内唯一的已知类型。
+            by_type: dict[ContentType | None, list[int]] = {}
+            for index in group:
+                ct = content_types[index] if content_types else None
+                by_type.setdefault(ct, []).append(index)
+            if len(by_type.keys() - {None}) <= 1:
+                units.append(WorkUnit(kind="group", indices=group))
+                continue
+            for indices in by_type.values():
+                if len(indices) == 1:
+                    singles.extend(indices)
+                else:
+                    units.append(WorkUnit(kind="group", indices=indices))
 
-        if res.groups:
-            logger.info(
-                "结构聚类：总句数=%d，模板组=%d (覆盖 %d 句)，单句 unit=%d",
-                len(texts),
-                len(res.groups),
-                sum(len(g) for g in res.groups),
-                len(units) - len(res.groups),
-            )
+        singles.sort()
+        for start in range(0, len(singles), batch_size):
+            units.append(WorkUnit(kind="single", indices=singles[start : start + batch_size]))
         return units
 
     def _build_dialog_units(
@@ -430,10 +450,11 @@ class BatchProcessor:
         context_notes: list[str | None],
         *,
         batch_size: int,
+        content_types: list[ContentType | None],
     ) -> list[WorkUnit]:
         """按 ``dialog_id`` 聚合并按 ``time`` 排序，构造 dialog units。
 
-        - 有 ``dialog_id`` → 每个 dialog_id 一个 dialog unit；单条 dialog 会由 pipeline
+        - 有 ``dialog_id`` → 每个 dialog_id 按显式类型冲突处分段；单条 dialog 会由 pipeline
           内部委托给单句翻译，但仍保留人物、关系和场景元数据
         - 多条对话按 ``time`` 升序排列（None 视为
           最早，稳定排序保持原始相对顺序）
@@ -467,27 +488,30 @@ class BatchProcessor:
                     i,
                 ),
             )
-            unit_speakers = [speakers[i] for i in idxs_sorted]
-            unit_times = [times[i] for i in idxs_sorted]
-            unit_addressees = [addressees[i] for i in idxs_sorted]
-            unit_scene_ids = [scene_ids[i] for i in idxs_sorted]
-            unit_relationship_stages = [relationship_stages[i] for i in idxs_sorted]
-            unit_scene_tones = [scene_tones[i] for i in idxs_sorted]
-            unit_context_notes = [context_notes[i] for i in idxs_sorted]
-            units.append(
-                WorkUnit(
-                    kind="dialog",
-                    indices=idxs_sorted,
-                    speakers=unit_speakers,
-                    times=unit_times,
-                    dialog_id=did,
-                    addressees=unit_addressees,
-                    scene_ids=unit_scene_ids,
-                    relationship_stages=unit_relationship_stages,
-                    scene_tones=unit_scene_tones,
-                    context_notes=unit_context_notes,
+            # 同一提示词只能选一种风格。按时间顺序切段，不把间隔的台词拼成一段。
+            segments: list[list[int]] = [[]]
+            current_type = None
+            for index in idxs_sorted:
+                hint = content_types[index]
+                if hint is not None and current_type is not None and hint != current_type:
+                    segments.append([])
+                segments[-1].append(index)
+                current_type = hint or current_type
+            for segment in segments:
+                units.append(
+                    WorkUnit(
+                        kind="dialog",
+                        indices=segment,
+                        speakers=[speakers[i] for i in segment],
+                        times=[times[i] for i in segment],
+                        dialog_id=did,
+                        addressees=[addressees[i] for i in segment],
+                        scene_ids=[scene_ids[i] for i in segment],
+                        relationship_stages=[relationship_stages[i] for i in segment],
+                        scene_tones=[scene_tones[i] for i in segment],
+                        context_notes=[context_notes[i] for i in segment],
+                    )
                 )
-            )
 
         # 散句按原始顺序切片成 single units
         orphans.sort()
@@ -509,66 +533,36 @@ class BatchProcessor:
 
     # ---------- 单元执行 ----------
 
+    @staticmethod
+    def _failure(source: str, exc: Exception, code: str = "AI_FAIL") -> TranslationResult:
+        return TranslationResult(
+            source=source,
+            translation=f"[ERROR: {code}] {source}",
+            status="error",
+            error_msg=str(exc),
+        )
+
     async def _run_group(
         self,
         sources: list[str],
         *,
         protected_tokens: list[list[str]],
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_top_k: int | None,
-        rag_collection: str | None = None,
-        content_type_hint: str | None = None,
-        enable_web_search: bool = False,
-        web_search_dense_threshold: float | None = None,
-        enable_vision: bool = True,
-        project_id: str | None = None,
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-        use_tm_exact_match: bool = False,
+        content_type: ContentType | None = None,
+        **options: Unpack[TranslationOptions],
     ) -> list[TranslationResult]:
-        from app.services.style_guide_service import ContentType
-
-        ct: ContentType | None = None
-        if content_type_hint:
-            for c in ContentType:
-                if c.value == content_type_hint:
-                    ct = c
-                    break
-            if ct is None:
-                # 宽松匹配
-                for c in ContentType:
-                    if c != ContentType.UNKNOWN and c.value in content_type_hint:
-                        ct = c
-                        break
         try:
-            return await self.pipeline.translate_group(
+            results = await self.pipeline.translate_group(
                 sources,
                 protected_tokens=protected_tokens,
-                enable_rag=enable_rag,
-                rag_threshold=rag_threshold,
-                rag_top_k=rag_top_k,
-                rag_collection=rag_collection,
-                content_type=ct,
-                enable_web_search=enable_web_search,
-                web_search_dense_threshold=web_search_dense_threshold,
-                enable_vision=enable_vision,
-                project_id=project_id,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                use_tm_exact_match=use_tm_exact_match,
+                content_type=content_type,
+                **options,
             )
-        except Exception as exc:  # 兜底：理论上 translate_group 不抛
-            logger.exception("translate_group 兜底捕获: %s", exc)
-            return [
-                TranslationResult(
-                    source=s,
-                    translation=f"[ERROR: AI_FAIL] {s}",
-                    status="error",
-                    error_msg=str(exc),
-                )
-                for s in sources
-            ]
+            if len(results) != len(sources):
+                raise ValueError("整组译文数量与原文不一致")
+            return results
+        except Exception as exc:
+            logger.exception("整组翻译失败")
+            return [self._failure(s, exc) for s in sources]
 
     async def _run_dialog(
         self,
@@ -578,216 +572,86 @@ class BatchProcessor:
         speakers: list[str | None],
         times: list[float | None] | None,
         dialog_id: str | None,
-        addressees: list[str | None] | None = None,
-        scene_ids: list[str | None] | None = None,
-        relationship_stages: list[str | None] | None = None,
-        scene_tones: list[str | None] | None = None,
-        context_notes: list[str | None] | None = None,
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_top_k: int | None,
-        rag_collection: str | None = None,
-        content_type_hint: str | None = None,
-        enable_web_search: bool = False,
-        web_search_dense_threshold: float | None = None,
-        enable_vision: bool = True,
-        project_id: str | None = None,
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-        use_tm_exact_match: bool = False,
+        content_type: ContentType | None = None,
+        **options: Unpack[_DialogOptions],
     ) -> list[TranslationResult]:
-        from app.services.style_guide_service import ContentType
-
-        ct: ContentType | None = None
-        if content_type_hint:
-            for c in ContentType:
-                if c.value == content_type_hint:
-                    ct = c
-                    break
-            if ct is None:
-                for c in ContentType:
-                    if c != ContentType.UNKNOWN and c.value in content_type_hint:
-                        ct = c
-                        break
         try:
-            context_kwargs = {}
-            for key, values in {
-                "addressees": addressees,
-                "scene_ids": scene_ids,
-                "relationship_stages": relationship_stages,
-                "scene_tones": scene_tones,
-                "context_notes": context_notes,
-            }.items():
-                if values and any(value is not None for value in values):
-                    context_kwargs[key] = values
-            return await self.pipeline.translate_dialog(
+            results = await self.pipeline.translate_dialog(
                 sources,
                 speakers,
                 protected_tokens=protected_tokens,
                 dialog_id=dialog_id,
                 times=times,
-                enable_rag=enable_rag,
-                rag_threshold=rag_threshold,
-                rag_top_k=rag_top_k,
-                rag_collection=rag_collection,
-                content_type=ct,
-                enable_web_search=enable_web_search,
-                web_search_dense_threshold=web_search_dense_threshold,
-                enable_vision=enable_vision,
-                project_id=project_id,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                use_tm_exact_match=use_tm_exact_match,
-                **context_kwargs,
+                content_type=content_type,
+                **options,
             )
-        except Exception as exc:  # 兜底：理论上 translate_dialog 不抛
-            logger.exception(
-                "translate_dialog 兜底捕获 dialog_id=%s: %s", dialog_id, exc
-            )
-            return [
-                TranslationResult(
-                    source=s,
-                    translation=f"[ERROR: DIALOG_FAIL] {s}",
-                    status="error",
-                    error_msg=str(exc),
-                )
-                for s in sources
-            ]
+            if len(results) != len(sources):
+                raise ValueError("对话译文数量与原文不一致")
+            return results
+        except Exception as exc:
+            logger.exception("对话翻译失败 dialog_id=%s", dialog_id)
+            return [self._failure(s, exc, "DIALOG_FAIL") for s in sources]
 
     async def _run_singles(
         self,
         sources: list[str],
         *,
         protected_tokens: list[list[str]],
-        enable_rag: bool,
-        rag_threshold: float | None,
-        rag_top_k: int | None,
-        rag_collection: str | None = None,
-        content_types: list[str | None] | None = None,
-        enable_web_search: bool = False,
-        web_search_dense_threshold: float | None = None,
-        enable_vision: bool = True,
-        project_id: str | None = None,
-        source_lang: str | None = None,
-        target_lang: str | None = None,
-        use_tm_exact_match: bool = False,
+        content_types: list[ContentType | None],
+        previous: list[dict],
         speakers: list[str | None] | None = None,
         addressees: list[str | None] | None = None,
         scene_ids: list[str | None] | None = None,
         relationship_stages: list[str | None] | None = None,
         scene_tones: list[str | None] | None = None,
         context_notes: list[str | None] | None = None,
+        **options: Unpack[TranslationOptions],
     ) -> list[TranslationResult]:
-        from app.services.style_guide_service import ContentType
-
-        results: list[TranslationResult] = []
-        cts = content_types or [None] * len(sources)
-        speaker_values = speakers or [None] * len(sources)
-        addressee_values = addressees or [None] * len(sources)
-        scene_id_values = scene_ids or [None] * len(sources)
-        relationship_stage_values = relationship_stages or [None] * len(sources)
-        scene_tone_values = scene_tones or [None] * len(sources)
-        context_note_values = context_notes or [None] * len(sources)
-        rows = zip(
-            sources,
-            cts,
-            speaker_values,
-            addressee_values,
-            scene_id_values,
-            relationship_stage_values,
-            scene_tone_values,
-            context_note_values,
-            protected_tokens,
-            strict=True,
-        )
-        for (
-            src,
-            ct_hint,
-            speaker,
-            addressee,
-            scene_id,
-            relationship_stage,
-            scene_tone,
-            context_note,
-            tokens,
-        ) in rows:
-            ct: ContentType | None = None
-            if ct_hint:
-                for c in ContentType:
-                    if c.value == ct_hint:
-                        ct = c
-                        break
-                if ct is None:
-                    for c in ContentType:
-                        if c != ContentType.UNKNOWN and c.value in ct_hint:
-                            ct = c
-                            break
+        context = {
+            "speaker": speakers,
+            "addressee": addressees,
+            "scene_id": scene_ids,
+            "relationship_stage": relationship_stages,
+            "scene_tone": scene_tones,
+            "context_note": context_notes,
+        }
+        results = []
+        for i, source in enumerate(sources):
+            if previous and previous[i].get("status") == "success":
+                results.append(TranslationResult.model_validate(previous[i]))
+                continue
             try:
-                context_kwargs = {
-                    key: value
-                    for key, value in {
-                        "speaker": speaker,
-                        "addressee": addressee,
-                        "scene_id": scene_id,
-                        "relationship_stage": relationship_stage,
-                        "scene_tone": scene_tone,
-                        "context_note": context_note,
-                    }.items()
-                    if value is not None
+                row_context = {
+                    key: values[i]
+                    for key, values in context.items()
+                    if values is not None and values[i] is not None
                 }
-                r = await self.pipeline.translate_single(
-                    src,
-                    protected_tokens=tokens,
-                    enable_rag=enable_rag,
-                    rag_threshold=rag_threshold,
-                    rag_top_k=rag_top_k,
-                    rag_collection=rag_collection,
-                    content_type=ct,
-                    enable_web_search=enable_web_search,
-                    web_search_dense_threshold=web_search_dense_threshold,
-                    enable_vision=enable_vision,
-                    project_id=project_id,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    use_tm_exact_match=use_tm_exact_match,
-                    **context_kwargs,
+                result = await self.pipeline.translate_single(
+                    source,
+                    protected_tokens=protected_tokens[i],
+                    content_type=content_types[i],
+                    **row_context,
+                    **options,
                 )
-            except Exception as exc:  # 兜底：理论上 translate_single 不抛
-                logger.exception("translate_single 兜底捕获: %s", exc)
-                r = TranslationResult(
-                    source=src,
-                    translation=f"[ERROR: AI_FAIL] {src}",
-                    status="error",
-                    error_msg=str(exc),
-                )
-            results.append(r)
+            except Exception as exc:
+                logger.exception("单句翻译失败")
+                result = self._failure(source, exc)
+            results.append(result)
         return results
-
-    # ---------- 结果重排 ----------
 
     @staticmethod
     def _restore_order(
-        units: list[WorkUnit],
-        results_by_batch: dict,
-        total: int,
+        units: list[list[int]],
+        results_by_batch: dict[str, list[dict]],
+        orig_to_unique: list[int],
     ) -> list[dict]:
-        """按原始输入索引重排，剔除未完成位置后输出紧凑列表。"""
-        slot: list[dict | None] = [None] * total
-        for unit_idx, unit in enumerate(units):
-            unit_results = results_by_batch.get(str(unit_idx))
-            if not unit_results:
-                continue
-            if len(unit_results) != len(unit.indices):
-                logger.warning(
-                    "unit %d 结果数量与索引数不一致（got=%d expected=%d），已跳过",
-                    unit_idx,
-                    len(unit_results),
-                    len(unit.indices),
-                )
-                continue
-            for orig_idx, r in zip(unit.indices, unit_results):
-                slot[orig_idx] = r
-        return [r for r in slot if r is not None]
+        """先按唯一行索引定位，再按原始行展开，最后跳过未完成的位置。"""
+        by_index = {}
+        for unit_index, indices in enumerate(units):
+            rows = results_by_batch.get(str(unit_index))
+            if rows and len(rows) == len(indices):
+                by_index.update(zip(indices, rows, strict=True))
+        return [by_index[i] for i in orig_to_unique if i in by_index]
 
     # ---------- 查询 ----------
 
@@ -809,27 +673,10 @@ class BatchProcessor:
         results_by_batch = state.get("results_by_batch") or {}
 
         if units_meta:
-            unit_objs = [WorkUnit(kind="single", indices=list(idxs)) for idxs in units_meta]
-            # unique 结果数 = units 覆盖的最大索引 + 1，或从 sources 长度推导
-            unique_sources = state.get("sources") or []
-            total_unique = len(unique_sources) if unique_sources else total
-            ordered_unique_dicts = self._restore_order(
-                unit_objs, results_by_batch, total_unique
-            )
+            mapping = state.get("orig_to_unique") or list(range(total))
+            ordered_dicts = self._restore_order(units_meta, results_by_batch, mapping)
         else:
-            ordered_unique_dicts = tracker.collect_results(state)
-            total_unique = len(ordered_unique_dicts)
-
-        # 去重任务：fan-out 到原始索引
-        orig_to_unique = state.get("orig_to_unique")
-        if orig_to_unique and total_unique < total:
-            ordered_dicts = [
-                ordered_unique_dicts[orig_to_unique[i]]
-                for i in range(total)
-                if orig_to_unique[i] < len(ordered_unique_dicts)
-            ]
-        else:
-            ordered_dicts = ordered_unique_dicts
+            ordered_dicts = tracker.collect_results(state)
 
         results = [TranslationResult(**d) for d in ordered_dicts]
         completed_count = len(results)

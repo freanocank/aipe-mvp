@@ -64,7 +64,6 @@ def build_translate_params(args: argparse.Namespace, task_id: str) -> dict:
         "batch_size": args.batch_size,
         "project_id": args.project_id,
         "enable_rag": _bool_form(args.enable_rag),
-        "rag_threshold": args.rag_threshold,
         "rag_top_k": args.rag_top_k,
         "enable_cluster": _bool_form(args.enable_cluster),
         "dialog_mode": _bool_form(args.dialog_mode),
@@ -73,6 +72,8 @@ def build_translate_params(args: argparse.Namespace, task_id: str) -> dict:
         "enable_vision": _bool_form(args.enable_vision),
         "use_tm_exact_match": _bool_form(args.use_tm_exact_match),
     }
+    if args.rag_threshold is not None:
+        data["rag_threshold"] = args.rag_threshold
     for field in ("source_lang", "target_lang"):
         if value := getattr(args, field, None):
             data[field] = value
@@ -182,7 +183,7 @@ def main() -> int:
         help="默认不传，让 project profile 决定；仅在需要人工覆盖时填写",
     )
     parser.add_argument("--batch-size", type=int, default=20)
-    parser.add_argument("--rag-threshold", type=float, default=0.85)
+    parser.add_argument("--rag-threshold", type=float, default=None)
     parser.add_argument("--rag-top-k", type=int, default=3)
     parser.add_argument("--no-rag", dest="enable_rag", action="store_false")
     parser.set_defaults(enable_rag=True)
